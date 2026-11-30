@@ -19,7 +19,7 @@ RUN pnpm exec vite build
 # of being compiled with `cargo install` on every cache miss. CI's Docs Build
 # job reads MDBOOK_VERSION and MDBOOK_SHA256_X86_64 from these ARGs, so bump
 # them here and both stay in step.
-FROM --platform=$BUILDPLATFORM rust:1.99-bookworm AS docs-builder
+FROM --platform=$BUILDPLATFORM rust:1.100-bookworm AS docs-builder
 ARG BUILDARCH
 ARG MDBOOK_VERSION=v0.4.52
 ARG MDBOOK_SHA256_X86_64=c0b903f01dd8f4edc644372ad2b80b1fdddd12552d37b6a098657cbd8eddd768
@@ -40,7 +40,7 @@ COPY docs/ docs/
 COPY scripts/ scripts/
 RUN bash scripts/build-docs.sh --copy
 
-FROM rust:1.99-bookworm AS backend-builder
+FROM rust:1.100-bookworm AS backend-builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libssl-dev && \
     rm -rf /var/lib/apt/lists/*
