@@ -189,6 +189,12 @@ paths reach the same data:
 deployment image references). On production (EKS) the kubelet can
 resolve `.svc.cluster.local` natively, so no split is needed.
 
+Builds reach the internal URL over plain HTTP, and the public URL over
+plain HTTP only when it's in-cluster or local (`check_plain_http_registry`
+in `watcher.rs`). Any other public URL is an ingress with TLS. Never mark
+an HTTPS registry insecure: Kaniko then races `http://` against `https://`,
+and an HTTP-to-HTTPS redirect breaks its pushes (#419).
+
 ### Frontend dev (standalone)
 
 ```bash
@@ -409,6 +415,15 @@ plugins.
   Plugins tab) are stored, but neither path reads them.
 - Plugin output can include Kubernetes objects of any kind. Deckwatch
   server-side-applies them with its own credentials.
+- **Wire types** (`PluginContext`, `PluginResult`, `PluginMetadata`, the
+  provision and deprovision requests and results, `PluginEvent`,
+  `SidecarSpec`, ...) are deckwatch-plugin-sdk's, a git dependency pinned by
+  tag in `Cargo.toml`. `src/plugins.rs` re-exports them, so code names them
+  `crate::plugins::*`; don't copy or redefine them there. Host-only types
+  (`LoadedPlugin`, `ValidationResult`, `CallOutcome`, ...) stay in deckwatch.
+  `src/plugins_contract_tests.rs` pins the wire format: when bumping the tag,
+  keep it passing and add new fields to its samples. The SDK's enums are
+  `#[non_exhaustive]`, so a `match` on one needs a `_` arm.
 
 Key files: `src/plugins.rs` (fetch, execute, merge), `src/handlers/plugins.rs`
 (`/api/plugins`), `src/handlers/applications.rs` (associations),

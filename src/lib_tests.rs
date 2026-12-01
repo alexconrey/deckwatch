@@ -6,6 +6,44 @@ use crate::plugin_fixture::{Behavior, FixturePlugin};
 use crate::plugins::{PluginCall, PluginContext, Trigger};
 use crate::test_tracing::capture;
 
+/// #419: the internal registry URL defaulted to the public one, so builds
+/// pushed to an HTTPS public registry as if it were plain HTTP.
+#[test]
+fn registry_internal_url_is_not_defaulted_to_the_public_url() {
+    let config =
+        Config::try_parse_from(["deckwatch", "--registry-public-url", "registry.example.com"])
+            .unwrap();
+    assert_eq!(
+        registry_urls(&config),
+        (Some("registry.example.com".to_string()), None)
+    );
+}
+
+#[test]
+fn registry_urls_keep_both_urls_when_set() {
+    let config = Config::try_parse_from([
+        "deckwatch",
+        "--registry-public-url",
+        "localhost:30500",
+        "--registry-internal-url",
+        "deckwatch-registry.deckwatch.svc.cluster.local:5000",
+    ])
+    .unwrap();
+    assert_eq!(
+        registry_urls(&config),
+        (
+            Some("localhost:30500".to_string()),
+            Some("deckwatch-registry.deckwatch.svc.cluster.local:5000".to_string())
+        )
+    );
+}
+
+#[test]
+fn registry_urls_are_none_when_unset() {
+    let config = Config::try_parse_from(["deckwatch"]).unwrap();
+    assert_eq!(registry_urls(&config), (None, None));
+}
+
 /// #301: deckwatch built its plugin telemetry without a call timeout, so no
 /// plugin call had a time limit and `plugin.timeout` could never happen.
 #[test]

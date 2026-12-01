@@ -5,8 +5,9 @@
 //! them per deployment operation, and merging their output into the
 //! Kubernetes Deployment object before it reaches the API server.
 //!
-//! See `docs/PLUGINS.md` for the operator and developer guide.
-//! See `deckwatch-plugin-sdk` for the shared types crate that plugin authors depend on.
+//! See `docs/PLUGINS.md` for the operator and developer guide. The types
+//! deckwatch exchanges with plugins come from `deckwatch-plugin-sdk`, the crate
+//! plugin authors depend on (re-exported below).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,7 +22,6 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use kube::api::{DynamicObject, Patch, PatchParams};
 use kube::Api;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{Instrument, Span};
 
@@ -34,305 +34,31 @@ use crate::plugin_events::{
 };
 use crate::state::AppState;
 
-// ── Shared types (mirror of deckwatch-plugin-sdk v0.9.0, plus the v0.10.0
-// `PluginEvent`s and `trace_context`) ─────────────────────────────────────────
-// These must stay in sync with `deckwatch-plugin-sdk/src/lib.rs`. The SDK is
-// the canonical source; this is the host-side copy for deserializing plugin
-// output without adding a workspace dependency on the SDK crate.
+// ── Shared types ─────────────────────────────────────────────────────────────
+// The types plugins exchange with deckwatch are deckwatch-plugin-sdk's, the
+// crate plugins are built with, so the two can't drift apart (#288). They're
+// re-exported here so the rest of deckwatch keeps naming them
+// `crate::plugins::*`. `plugins_contract_tests.rs` pins their wire format.
+//
+// How the call funnel uses them:
+// - it fills in the requests' `trace_context`; callers leave it `None`;
+// - it takes `events` out of a result's raw output before parsing the rest
+//   (`parse_output`), so a result's `events` is always empty after a call: use
+//   `CallOutcome::events`.
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PluginContext {
-    pub namespace: String,
-    pub deployment_name: String,
-    pub annotations: std::collections::HashMap<String, String>,
-    pub labels: std::collections::HashMap<String, String>,
-    /// Outputs from plugins that have already run this invocation.
-    /// Populated by `apply_plugins` before each plugin call.
-    #[serde(default)]
-    pub plugin_outputs:
-        std::collections::HashMap<String, std::collections::HashMap<String, String>>,
-
-    /// Provisioned infrastructure resources for this application, keyed by
-    /// `"{plugin_name}/{resource_id}"`. Each value is the state map persisted
-    /// when the resource was provisioned (e.g. `{"DB_HOST": "...", "DB_PORT": "5432"}`).
-    ///
-    /// Populated by `reconcile_application_plugins` before each `run_plugin` call.
-    /// Plugins use this to avoid redundant cloud API calls on every reconcile cycle.
-    /// Old hosts that do not populate this field deserialize to an empty map.
-    #[serde(default)]
-    pub provisioned_resources:
-        std::collections::HashMap<String, std::collections::HashMap<String, String>>,
-
-    /// W3C `traceparent` of the plugin call, set only while deckwatch exports
-    /// traces (an OpenTelemetry layer is active). A plugin can put it on its
-    /// outbound HTTP calls so they join the trace. Filled by the call funnel;
-    /// callers leave it `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace_context: Option<String>,
-}
-
-/// Structured plugin output requesting SA creation/reconciliation.
-///
-/// When a plugin sets this field, deckwatch's own SA handler creates or patches
-/// the ServiceAccount (with retry on 409) instead of going through the generic
-/// `kubernetes_resources` path. This gives full visibility in the deckwatch UI
-/// and audit log, and avoids silent failures when the ClusterRole is missing.
-///
-/// Mirrors `deckwatch_plugin_sdk::WantsServiceAccount` — kept in sync manually.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WantsServiceAccount {
-    pub name: String,
-    /// IRSA role ARN for `eks.amazonaws.com/role-arn` annotation.
-    /// Empty string means no IRSA — a plain SA is created.
-    #[serde(default)]
-    pub irsa_role_arn: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PluginResult {
-    #[serde(default)]
-    pub env_vars: Vec<EnvVarSpec>,
-    #[serde(default)]
-    pub sidecars: Vec<SidecarSpec>,
-    #[serde(default)]
-    pub kubernetes_resources: Vec<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_account_name: Option<String>,
-    /// Structured SA request — preferred over emitting a raw SA in
-    /// `kubernetes_resources`. Deckwatch handles create/patch with retry and
-    /// surfaces the result in the UI and audit log.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wants_service_account: Option<WantsServiceAccount>,
-    /// Key-value data shared with downstream plugins via `ctx.plugin_outputs`.
-    #[serde(default)]
-    pub outputs: std::collections::HashMap<String, String>,
-
-    /// Annotations to stamp on the deployment's `metadata.annotations`.
-    ///
-    /// Keys should be namespaced (e.g. `"myorg.io/vault-injected": "true"`).
-    /// Deckwatch merges these into the SSA patch `metadata.annotations`.
-    /// Old plugins deserialize to an empty map.
-    #[serde(default)]
-    pub deployment_annotations: std::collections::HashMap<String, String>,
-
-    /// Labels to stamp on the deployment's `metadata.labels`.
-    ///
-    /// Keys should be namespaced (e.g. `"myorg.io/managed-by-vault": "true"`).
-    /// Deckwatch includes these in the SSA patch `metadata.labels`.
-    /// Old plugins deserialize to an empty map.
-    #[serde(default)]
-    pub deployment_labels: std::collections::HashMap<String, String>,
-
-    /// Init containers to prepend to `spec.template.spec.initContainers`.
-    /// Old plugins that do not emit this field deserialize to an empty vec.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub init_containers: Vec<SidecarSpec>,
-
-    /// Errors the plugin wants surfaced. Each becomes an `error` event with
-    /// code `plugin.unspecified` (unless it's the SDK's copy of a structured
-    /// event); the deployment is not blocked. Prefer `events`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub errors: Vec<String>,
-
-    /// Non-fatal warnings. Each becomes a `warning` event, like `errors`; the
-    /// deployment is not blocked. Old plugins deserialize to an empty vec.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-
-    /// Structured notices (SDK `PluginEvent`). Merged with `errors` and
-    /// `warnings` by the call funnel (`plugin_events::normalize`) and returned
-    /// to whoever triggered the call. The funnel reads them from the raw
-    /// output, so after a call this is always empty; use `CallOutcome::events`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub events: Vec<PluginEvent>,
-}
-
-/// Severity of a [`PluginEvent`].
-///
-/// Mirrors `deckwatch_plugin_sdk::EventSeverity` — kept in sync manually.
-/// `Unknown` (a severity from a newer SDK) is treated as `Warning`.
-#[non_exhaustive]
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum EventSeverity {
-    #[default]
-    Info,
-    Warning,
-    Error,
-    #[serde(other)]
-    Unknown,
-}
-
-/// A notice, warning or error a plugin reports from a call.
-///
-/// Mirrors `deckwatch_plugin_sdk::PluginEvent` (SDK 0.10.0) — kept in sync
-/// manually. Every key may be missing (`#[serde(default)]` on the struct), so
-/// one partial or hand-written event can't make deckwatch reject the whole
-/// result: a missing severity reads as `info`, and an empty code is treated as
-/// `plugin.unspecified`. The host also uses this type for failures it detects
-/// itself, with the reserved `plugin.*` codes (see `plugin_events::codes`).
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
-pub struct PluginEvent {
-    pub severity: EventSeverity,
-    /// `<plugin-name>.<code>`. `plugin.*` is reserved for the host.
-    pub code: String,
-    pub message: String,
-    /// The `PluginResource` id the event is about.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resource_id: Option<String>,
-    /// The Kubernetes object the event is about.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub object: Option<KubernetesObjectRef>,
-    #[serde(default)]
-    pub retryable: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-}
-
-impl PluginEvent {
-    /// The copy the SDK's result helpers put in the legacy `errors`,
-    /// `warnings` and deprovision `message` fields for older hosts:
-    /// `"<code>: <message>"`, or just the message when `code` is empty.
-    /// Mirrors `deckwatch_plugin_sdk::PluginEvent::legacy_text`; the funnel
-    /// uses it to report each problem once.
-    pub fn legacy_text(&self) -> String {
-        if self.code.is_empty() {
-            self.message.clone()
-        } else {
-            format!("{}: {}", self.code, self.message)
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct EnvVarSpec {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub value: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value_from: Option<EnvVarSourceSpec>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnvVarSourceSpec {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_key_ref: Option<SecretKeyRefSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config_map_key_ref: Option<ConfigMapKeyRefSpec>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SecretKeyRefSpec {
-    pub name: String,
-    pub key: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConfigMapKeyRefSpec {
-    pub name: String,
-    pub key: String,
-}
-
-/// A volume to attach to the pod, declared by a plugin sidecar.
-/// Mirrors `deckwatch_plugin_sdk::VolumeSpec` — kept in sync manually.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VolumeSpec {
-    pub name: String,
-    pub volume_type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub size_limit: Option<String>,
-}
-
-/// A volume mount descriptor.
-/// Mirrors `deckwatch_plugin_sdk::VolumeMountSpec` — kept in sync manually.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VolumeMountSpec {
-    pub name: String,
-    pub mount_path: String,
-    #[serde(default)]
-    pub read_only: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sub_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SidecarSpec {
-    pub name: String,
-    pub image: String,
-    #[serde(default)]
-    pub env: Vec<EnvVarSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<i32>,
-    /// CPU request. Takes precedence over deprecated `cpu`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_request: Option<String>,
-    /// CPU limit. Takes precedence over deprecated `cpu`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_limit: Option<String>,
-    /// Memory request. Takes precedence over deprecated `memory`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_request: Option<String>,
-    /// Memory limit. Takes precedence over deprecated `memory`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_limit: Option<String>,
-    /// Deprecated: use `cpu_request`/`cpu_limit`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu: Option<String>,
-    /// Deprecated: use `memory_request`/`memory_limit`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory: Option<String>,
-    /// Volumes required by this sidecar (merged into pod `spec.volumes`).
-    #[serde(default)]
-    pub volumes: Vec<VolumeSpec>,
-    /// Volume mounts for this sidecar container.
-    #[serde(default)]
-    pub volume_mounts: Vec<VolumeMountSpec>,
-    /// Volume mounts to add to the primary container on behalf of this sidecar.
-    #[serde(default)]
-    pub primary_volume_mounts: Vec<VolumeMountSpec>,
-}
+pub use deckwatch_plugin_sdk::{
+    ConfigField, ConfigFieldType, EnvVarSpec, EventSeverity, KubernetesObjectRef, McpTuningField,
+    PluginContext, PluginEvent, PluginMetadata, PluginResource, PluginResult, ProvisioningStatus,
+    ResourceDeprovisionRequest, ResourceDeprovisionResult, ResourceProvisionRequest,
+    ResourceProvisionResult, SidecarSpec, VolumeMountSpec, VolumeSpec, WantsServiceAccount,
+};
 
 // ── Annotation key prefixes ───────────────────────────────────────────────────
 
 const PLUGIN_ENV_ANNOTATION_PREFIX: &str = "deckwatch.plugin-env/";
 const PLUGIN_SIDECAR_ANNOTATION_PREFIX: &str = "deckwatch.plugin-sidecar/";
 
-// ── LoadedPlugin ─────────────────────────────────────────────────────────────
-
-/// The data type of a plugin configuration field.
-///
-/// Mirrors `deckwatch_plugin_sdk::ConfigFieldType` — kept in sync manually.
-/// See `deckwatch-plugin-sdk/src/lib.rs` for the canonical definition.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigFieldType {
-    /// Plain text input. Stored in plugin config as-is.
-    #[default]
-    String,
-    /// Masked text input. Stored encrypted in `PluginConfig.config` using the
-    /// same AES-256-GCM envelope as `DeckwatchSettings.credentials`.
-    Secret,
-    /// Checkbox. Stored as `"true"` or `"false"`.
-    Bool,
-    /// Key/value pairs, edited as one row per pair (e.g. resource tags). Stored
-    /// as a JSON object of string keys to string values, e.g.
-    /// `{"Team":"platform"}`; empty means no pairs. Validated on save by
-    /// [`validate_key_value_field`].
-    KeyValue,
-    /// Dropdown. The field must have a non-empty `options` list.
-    Select,
-    /// A field type this deckwatch doesn't know (from a newer plugin SDK).
-    ///
-    /// Without this fallback, one unrecognised `field_type` fails the whole
-    /// `metadata()` parse, and the plugin silently loses every config field and
-    /// resource it declares. Rendered as a plain text input. serde requires
-    /// `#[serde(other)]` on the last variant.
-    #[serde(other)]
-    Unknown,
-}
+// ── `key_value` config fields ────────────────────────────────────────────────
 
 /// Validate every `key_value` field among `updates` against `schema`. Returns
 /// the first error, prefixed with the field key. Keys not in the schema, or of
@@ -353,259 +79,13 @@ pub fn validate_key_value_updates<'a>(
 }
 
 /// Check the stored value of a [`ConfigFieldType::KeyValue`] field: a JSON
-/// object of string keys to string values, or empty for no pairs. Mirrors
-/// `deckwatch_plugin_sdk::parse_key_value_field`, which plugins use to read it.
+/// object of string keys to string values, or empty for no pairs. Plugins read
+/// it with the SDK's `parse_key_value_field`, which this calls.
 pub fn validate_key_value_field(raw: &str) -> Result<(), String> {
-    if raw.trim().is_empty() {
-        return Ok(());
-    }
-    let value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("not a JSON object: {e}"))?;
-    let object = value
-        .as_object()
-        .ok_or("expected a JSON object of string keys to string values")?;
-    match object.iter().find(|(_, v)| !v.is_string()) {
-        Some((k, v)) => Err(format!("value for {k:?} must be a string, got {v}")),
-        None => Ok(()),
-    }
+    deckwatch_plugin_sdk::parse_key_value_field(raw).map(|_| ())
 }
 
-/// A single field in a plugin's self-declared configuration schema.
-///
-/// Mirrors `deckwatch_plugin_sdk::ConfigField` — kept in sync manually.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ConfigField {
-    /// Machine-readable key. Matched against keys in `PluginConfig.config` and `inherit_env_keys`.
-    pub key: String,
-    /// Human-readable label for the settings form.
-    pub label: String,
-    /// Help text rendered below the field.
-    #[serde(default)]
-    pub description: String,
-    /// The type of form control to render.
-    pub field_type: ConfigFieldType,
-    /// Default value rendered in the form when no saved value exists.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
-    /// Whether the field must be non-empty before deckwatch accepts settings.
-    #[serde(default)]
-    pub required: bool,
-    /// Allowed values for `select` fields. Ignored for other field types.
-    #[serde(default)]
-    pub options: Vec<String>,
-    /// When `Some`, this field is sourced from an environment variable rather
-    /// than direct user input. The UI renders the field as read-only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_source: Option<String>,
-}
-
-/// A field that an operator fills in to tune MCP guidance for a specific plugin.
-/// Mirrors `deckwatch_plugin_sdk::McpTuningField` — kept in sync manually.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct McpTuningField {
-    /// Machine-readable key. Matched against keys in `PluginConfig.mcp_tuning`.
-    pub key: String,
-    /// Human-readable label for the MCP Tuning settings form.
-    pub label: String,
-    /// Help text rendered below the field.
-    #[serde(default)]
-    pub description: String,
-    /// Example value shown as the input placeholder.
-    #[serde(default)]
-    pub placeholder: String,
-    /// Default value pre-filled in the form.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
-}
-
-/// Metadata returned by the plugin's `metadata()` WASM export.
-/// Mirrors `deckwatch_plugin_sdk::PluginMetadata` — kept in sync manually.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PluginMetadata {
-    pub name: String,
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub provides: Vec<String>,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    #[serde(default)]
-    pub optional_depends_on: Vec<String>,
-    /// Schema for this plugin's operator-supplied configuration.
-    /// Old plugins that do not export this field deserialize to an empty Vec.
-    #[serde(default)]
-    pub config_schema: Vec<ConfigField>,
-    /// Resource types this plugin can provision (e.g. RDS, S3).
-    /// Deckwatch reads this at load time to render Infrastructure buttons on Application pages.
-    /// Old plugins that do not export this field deserialize to an empty Vec.
-    #[serde(default)]
-    pub resources: Vec<PluginResource>,
-    /// Minimum deckwatch version required to run this plugin.
-    /// Old plugins that do not export this field default to None (no constraint).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_deckwatch_version: Option<String>,
-    /// Operator-facing fields for MCP-level guidance tuning.
-    /// Saved values are injected into every MCP `initialize` response as a
-    /// `[Plugin: {name}]` block so the AI agent sees current conventions.
-    /// Old plugins that do not export this field deserialize to an empty Vec.
-    #[serde(default)]
-    pub mcp_tuning_fields: Vec<McpTuningField>,
-}
-
-/// A provisionable infrastructure resource declared by a plugin.
-/// Mirrors `deckwatch_plugin_sdk::PluginResource` — kept in sync manually.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PluginResource {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub icon: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub singleton: bool,
-    #[serde(default)]
-    pub fields: Vec<ConfigField>,
-    #[serde(default)]
-    pub output_keys: Vec<String>,
-}
-
-/// Request sent to the plugin's `provision()` WASM export.
-/// Mirrors `deckwatch_plugin_sdk::ResourceProvisionRequest` — kept in sync manually.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ResourceProvisionRequest {
-    pub application_name: String,
-    pub namespace: String,
-    pub resource_id: String,
-    pub fields: std::collections::HashMap<String, String>,
-    /// W3C `traceparent`, as in [`PluginContext::trace_context`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace_context: Option<String>,
-}
-
-/// Result returned from the plugin's `provision()` WASM export.
-/// Mirrors `deckwatch_plugin_sdk::ResourceProvisionResult` — kept in sync manually.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ResourceProvisionResult {
-    #[serde(default)]
-    pub state: std::collections::HashMap<String, String>,
-    /// Annotations to stamp on all application deployments (e.g. `"deckwatch.io/aws-s3-bucket"`).
-    /// Old plugins without this field deserialize to an empty map.
-    #[serde(default)]
-    pub deployment_annotations: std::collections::HashMap<String, String>,
-    /// Sidecars to inject into all application deployments and cronjobs.
-    /// Old plugins that do not return this field deserialize to an empty vec.
-    #[serde(default)]
-    pub sidecars: Vec<SidecarSpec>,
-    /// Init containers to prepend to `initContainers` on all application deployments.
-    /// Old plugins that do not emit this field deserialize to an empty vec.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub init_containers: Vec<SidecarSpec>,
-    #[serde(default)]
-    pub kubernetes_resources: Vec<serde_json::Value>,
-    /// ServiceAccounts for deckwatch to create or patch, one per pod identity
-    /// the resource needs (e.g. the application's IRSA account and a
-    /// bootstrap Job's). Created before `kubernetes_resources` are applied, so
-    /// those can reference them; no pod is bound to them here. Preferred over
-    /// a raw ServiceAccount in `kubernetes_resources`: ServiceAccounts are
-    /// managed by deckwatch, not by plugins. Old plugins don't send it.
-    ///
-    /// Mirrors `deckwatch_plugin_sdk::ResourceProvisionResult::wants_service_accounts`
-    /// (SDK 0.10.2).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub wants_service_accounts: Vec<WantsServiceAccount>,
-    #[serde(default)]
-    pub errors: Vec<String>,
-    /// Non-fatal warnings to surface in deckwatch logs at WARN level.
-    /// Old plugins deserialize to an empty vec.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-    /// Provisioning lifecycle status. Defaults to `Pending` for old plugins.
-    #[serde(default)]
-    pub status: ProvisioningStatus,
-    /// Minimum seconds before deckwatch should re-poll this resource.
-    /// `None` means poll every cycle (the existing behaviour).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after_secs: Option<u64>,
-    /// Structured notices, as in [`PluginResult::events`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub events: Vec<PluginEvent>,
-}
-
-/// Input to a plugin's `deprovision()` WASM export.
-/// Mirrors `deckwatch_plugin_sdk::ResourceDeprovisionRequest` — kept in sync manually.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ResourceDeprovisionRequest {
-    pub application_name: String,
-    pub namespace: String,
-    pub resource_id: String,
-    #[serde(default)]
-    pub state: std::collections::HashMap<String, String>,
-    #[serde(default)]
-    pub fields: std::collections::HashMap<String, String>,
-    /// W3C `traceparent`, as in [`PluginContext::trace_context`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trace_context: Option<String>,
-}
-
-/// Provisioning lifecycle status of a plugin-managed infrastructure resource.
-///
-/// Returned by the plugin's `provision()` export. Deckwatch uses this to drive
-/// the polling loop in `reconcile_pending_resources`.
-///
-/// Mirrors `deckwatch_plugin_sdk::ProvisioningStatus` — kept in sync manually.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub enum ProvisioningStatus {
-    /// Resource creation is still in progress — re-poll next cycle.
-    #[default]
-    Pending,
-    /// Resource is fully provisioned and available — stop polling.
-    Available,
-    /// Resource provisioning failed — surface in UI and stop polling.
-    Failed,
-}
-
-/// What the plugin returns from `deprovision()`.
-/// Mirrors `deckwatch_plugin_sdk::ResourceDeprovisionResult` — kept in sync manually.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ResourceDeprovisionResult {
-    #[serde(default)]
-    pub errors: Vec<String>,
-    /// What was and wasn't cleaned up. Returned to the operator (HTTP
-    /// `DELETE` body and the MCP `deprovision_resource` result) as an `info`
-    /// event.
-    #[serde(default)]
-    pub message: String,
-    /// Structured notices, as in [`PluginResult::events`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub events: Vec<PluginEvent>,
-    /// Kubernetes objects the plugin wants deleted from the application's
-    /// namespace once `deprovision()` returns (SDK v0.10.0). Deckwatch only
-    /// deletes allowed kinds; see
-    /// `handlers::application_resources::delete_requested_objects`.
-    /// Old plugins deserialize to an empty vec.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub delete_kubernetes_resources: Vec<KubernetesObjectRef>,
-}
-
-/// A Kubernetes object named by a plugin. There is no namespace: deckwatch
-/// only ever acts in the application's namespace, and ignores a `namespace`
-/// key if a plugin sends one.
-///
-/// Mirrors `deckwatch_plugin_sdk::KubernetesObjectRef` (SDK v0.10.0) — kept in
-/// sync manually. Missing fields default to empty here, so one malformed entry
-/// is refused on its own instead of discarding the plugin's whole result.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KubernetesObjectRef {
-    #[serde(default)]
-    pub api_version: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub name: String,
-}
+// ── LoadedPlugin ─────────────────────────────────────────────────────────────
 
 /// A fetched plugin ready to execute. Stores raw WASM bytes and instantiates
 /// a fresh `extism::Plugin` per call to avoid thread-safety concerns.
@@ -3371,6 +2851,7 @@ mod tests {
                     env_source: None,
                 },
             ],
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&meta).expect("should serialize");
@@ -4040,3 +3521,7 @@ mod funnel_tests;
 #[cfg(test)]
 #[path = "plugins_runtime_tests.rs"]
 mod runtime_tests;
+
+#[cfg(test)]
+#[path = "plugins_contract_tests.rs"]
+mod contract_tests;

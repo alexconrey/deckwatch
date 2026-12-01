@@ -105,9 +105,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `http://<prometheus>:9090/api/v1/otlp/v1/metrics` and restart deckwatch.
   Then import the dashboards from `dashboards/` again. If deckwatch's job
   isn't `deckwatch` (you set `service.namespace` or another service name),
-  pick it in their new **Job (OTLP)** variable. With more than one replica,
-  give each pod its own `service.instance.id`, for example
-  `telemetry.otlp.resourceAttributes` `service.instance.id: $(POD_NAME)`. See
+  pick it in their new **Job (OTLP)** variable. See
   [docs/MCP.md](docs/MCP.md#metrics-in-grafana). (#427, #398)
 - **Compiled plugins are cached only if `DECKWATCH_CACHE_DIR` is set.**
   extism used to cache them in wasmtime's default directory under `$HOME`
@@ -134,6 +132,14 @@ Changes merged since the last release are listed under `[Unreleased]`.
   manage deckwatch's RBAC yourself, add them, or applications with
   OpenTelemetry injection on (see Added) leave their StatefulSets out, and
   deckwatch logs a warning every 10 minutes. (#398, #404)
+- **A public registry hostname without TLS now needs `registry.internalUrl`.**
+  Builds push to `registry.publicUrl` over HTTPS unless it's in-cluster or
+  local (a Service name, `localhost`, an IP). If yours is a hostname that
+  serves the registry over plain HTTP, such as an ingress without TLS, set
+  `registry.internalUrl`, to the registry Service
+  (`<release>-registry.<ns>.svc.cluster.local:5000`) or to the same hostname.
+  The chart's default (no `publicUrl`) and ingresses with TLS need no change.
+  (#419, #428)
 
 ### Security
 
@@ -301,6 +307,19 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **Builds no longer fail now and then with `NAME_UNKNOWN: unknown route`
+  when the registry is behind an ingress with TLS.** deckwatch passed Kaniko
+  `--insecure-registry`, and crane `--insecure`, for the public registry URL
+  as well as for an in-cluster one. Kaniko then also tried `http://`
+  whenever `https://` took more than 300 ms to answer. When `http://`
+  answered first, the ingress's redirect to HTTPS turned the layer upload
+  `POST` into a `GET`, which the registry doesn't serve. Builds now use plain
+  HTTP only for `registry.internalUrl` and for a public URL that is
+  in-cluster or local, and reach any other public URL over HTTPS, as does
+  the check that a pushed image can be pulled. With both URLs set, as in the
+  k3d setup, pushes to the internal URL now get `--insecure-registry`, which
+  they didn't before. See
+  [docs/REGISTRY.md](docs/REGISTRY.md#plain-http-or-https). (#419, #428)
 - **The overview dashboard counts managed deployments, ingresses and GitOps
   watchers once, however many replicas run.** Every replica exports these
   gauges with the same value, and the panels added them up. They now take one
@@ -308,6 +327,15 @@ Changes merged since the last release are listed under `[Unreleased]`.
   dashboard's loaded-plugins stat does the same. Active SSE connections,
   which are each replica's own, are now added up across replicas. (#427,
   #397)
+- **Each replica's OpenTelemetry export has its own `service.instance.id`.**
+  deckwatch set none, so replicas exporting metrics to the same Prometheus
+  OTLP receiver produced the same series (the receiver makes the attribute
+  the `instance` label), and overwrote each other's values. deckwatch now
+  sets it on traces, logs and metrics to the pod name (`POD_NAME`, which the
+  chart sets from the downward API), else `HOSTNAME`, else a random UUID
+  chosen at startup. A `service.instance.id` set in
+  `OTEL_RESOURCE_ATTRIBUTES` (Helm `telemetry.otlp.resourceAttributes`) still
+  wins. (#433)
 - **Plugin calls no longer stall the server, so the pod stops restarting.**
   Plugins ran on the async runtime's worker threads, and a container CPU
   limit under 2 cores leaves the runtime a single worker. While a plugin ran
@@ -371,6 +399,18 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `max`. An MCP test checks, through the real `/mcp` handler, that every tool
   call is one `tools/call` observation of the duration histogram with its
   tool, action, error type and decision. (#427)
+- deckwatch uses deckwatch-plugin-sdk's types for what it exchanges with
+  plugins (`PluginContext`, `PluginResult`, `PluginMetadata`, the provision
+  and deprovision requests and results, events, sidecars), instead of its own
+  copies, which had drifted from the SDK's in both directions. The SDK is a
+  new dependency, pinned to v0.10.1 by git tag (its only dependencies are
+  serde and serde_json). The wire format doesn't change:
+  `src/plugins_contract_tests.rs` checks that plugin output deckwatch accepted
+  still parses to the same values, output it refused is refused with the same
+  message, and what deckwatch sends plugins, stores and serves is byte for
+  byte the same. Only a few `plugin.output_invalid` messages read
+  differently: they name the SDK's `EnvVarSource`, `SecretKeyRef` and
+  `ConfigMapKeyRef`, without deckwatch's `Spec` suffix. (#434, #288)
 
 ## [0.7.0] - 2026-11-25
 

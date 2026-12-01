@@ -236,42 +236,251 @@ fn rewrite_registry_url_no_rewrite_when_both_none() {
     assert_eq!(result, "ghcr.io/org/myapp");
 }
 
-// ---- check_internal_registry ----
+// ---- check_plain_http_registry ----
 
 #[test]
-fn check_internal_registry_matches_public_url() {
-    assert!(check_internal_registry(
+fn check_plain_http_registry_true_for_internal_url() {
+    assert!(check_plain_http_registry(
+        Some("registry.default.svc.cluster.local:5000"),
         Some("registry.example.com"),
-        Some("registry.default.svc.cluster.local:5000"),
-        "registry.example.com/myapp:latest",
-    ));
-}
-
-#[test]
-fn check_internal_registry_falls_back_to_internal_url() {
-    assert!(check_internal_registry(
-        None,
-        Some("registry.default.svc.cluster.local:5000"),
         "registry.default.svc.cluster.local:5000/myapp:latest",
     ));
 }
 
 #[test]
-fn check_internal_registry_false_for_external() {
-    assert!(!check_internal_registry(
-        Some("registry.example.com"),
+fn check_plain_http_registry_true_for_internal_url_without_public_url() {
+    assert!(check_plain_http_registry(
         Some("registry.default.svc.cluster.local:5000"),
+        None,
+        "registry.default.svc.cluster.local:5000/myapp:latest",
+    ));
+}
+
+/// #419: a public hostname is served over HTTPS by its ingress. Marking it
+/// insecure let Kaniko fall back to http://, and the redirect to HTTPS
+/// turned its upload POST into a GET.
+#[test]
+fn check_plain_http_registry_false_for_public_hostname() {
+    assert!(!check_plain_http_registry(
+        None,
+        Some("registry.example.com"),
+        "registry.example.com/myapp:latest",
+    ));
+}
+
+#[test]
+fn check_plain_http_registry_true_for_cluster_local_public_url() {
+    // The chart's default publicUrl when none is set.
+    assert!(check_plain_http_registry(
+        None,
+        Some("deckwatch-registry.deckwatch.svc.cluster.local:5000"),
+        "deckwatch-registry.deckwatch.svc.cluster.local:5000/myapp:latest",
+    ));
+}
+
+#[test]
+fn check_plain_http_registry_true_for_internal_url_equal_to_public_hostname() {
+    // How to push to a public hostname that serves plain HTTP.
+    assert!(check_plain_http_registry(
+        Some("registry.example.com"),
+        Some("registry.example.com"),
+        "registry.example.com/myapp:latest",
+    ));
+}
+
+#[test]
+fn check_plain_http_registry_false_for_external() {
+    assert!(!check_plain_http_registry(
+        Some("registry.default.svc.cluster.local:5000"),
+        Some("registry.example.com"),
         "ghcr.io/org/myapp:latest",
     ));
 }
 
 #[test]
-fn check_internal_registry_false_when_both_none() {
-    assert!(!check_internal_registry(
+fn check_plain_http_registry_false_when_both_none() {
+    assert!(!check_plain_http_registry(
         None,
         None,
         "ghcr.io/org/myapp:latest"
     ));
+}
+
+#[test]
+fn check_plain_http_registry_needs_a_whole_host() {
+    assert!(!check_plain_http_registry(
+        Some("registry:5000"),
+        None,
+        "registry:50001/myapp:latest",
+    ));
+    assert!(!check_plain_http_registry(
+        None,
+        Some("localhost:5000"),
+        "localhost:50001/myapp:latest",
+    ));
+}
+
+#[test]
+fn check_plain_http_registry_ignores_trailing_slash() {
+    assert!(check_plain_http_registry(
+        Some("registry.default.svc.cluster.local:5000/"),
+        None,
+        "registry.default.svc.cluster.local:5000/myapp:latest",
+    ));
+}
+
+// ---- Kaniko destination and plain HTTP, per deployment shape ----
+
+/// Returns (Kaniko destination, plain HTTP?) for a repository under the
+/// public URL, the way trigger_build and create_manifest_job see it.
+fn push_target(internal: Option<&str>, public: Option<&str>, oci_repo: &str) -> (String, bool) {
+    let destination = rewrite_registry_url(internal, public, oci_repo);
+    let plain_http = check_plain_http_registry(internal, public, &destination);
+    (destination, plain_http)
+}
+
+#[test]
+fn push_target_public_hostname_only_uses_https() {
+    // publicUrl behind a TLS ingress, internalUrl unset (#419).
+    assert_eq!(
+        push_target(
+            None,
+            Some("registry.example.com"),
+            "registry.example.com/myapp"
+        ),
+        ("registry.example.com/myapp".to_string(), false)
+    );
+}
+
+#[test]
+fn push_target_chart_default_uses_plain_http() {
+    let public = "deckwatch-registry.deckwatch.svc.cluster.local:5000";
+    assert_eq!(
+        push_target(None, Some(public), &format!("{public}/myapp")),
+        (format!("{public}/myapp"), true)
+    );
+}
+
+#[test]
+fn push_target_split_urls_push_to_internal_over_plain_http() {
+    // The k3d setup: kubelet pulls via localhost:30500, Kaniko pushes to
+    // the Service. Before #419 this got no --insecure-registry.
+    assert_eq!(
+        push_target(
+            Some("deckwatch-registry.deckwatch.svc.cluster.local:5000"),
+            Some("localhost:30500"),
+            "localhost:30500/myapp",
+        ),
+        (
+            "deckwatch-registry.deckwatch.svc.cluster.local:5000/myapp".to_string(),
+            true
+        )
+    );
+}
+
+#[test]
+fn push_target_ingress_with_internal_service_pushes_in_cluster() {
+    assert_eq!(
+        push_target(
+            Some("deckwatch-registry.deckwatch.svc.cluster.local:5000"),
+            Some("registry.example.com"),
+            "registry.example.com/myapp",
+        ),
+        (
+            "deckwatch-registry.deckwatch.svc.cluster.local:5000/myapp".to_string(),
+            true
+        )
+    );
+}
+
+// ---- is_cluster_local_host ----
+
+#[test]
+fn is_cluster_local_host_recognizes_in_cluster_and_local_addresses() {
+    for url in [
+        "deckwatch-registry.deckwatch.svc.cluster.local:5000",
+        "deckwatch-registry.deckwatch.svc:5000",
+        "deckwatch-registry:5000",
+        "deckwatch-registry",
+        "localhost:30500",
+        "LOCALHOST:30500",
+        "registry.localhost",
+        "10.0.0.5:30500",
+        "127.0.0.1",
+        "[::1]:5000",
+        "deckwatch-registry.deckwatch.svc.cluster.local:5000/team",
+        "http://localhost:5000",
+    ] {
+        assert!(is_cluster_local_host(url), "{url} should be cluster-local");
+    }
+}
+
+#[test]
+fn is_cluster_local_host_treats_other_hostnames_as_ingress() {
+    for url in [
+        "registry.example.com",
+        "registry.example.com:443",
+        "registry.example.com/team",
+        "https://registry.example.com",
+        "registry.svc.example.com",
+        // <service>.<namespace> can't be told apart from a domain like
+        // example.com; set registry.internalUrl for it.
+        "deckwatch-registry.deckwatch",
+    ] {
+        assert!(
+            !is_cluster_local_host(url),
+            "{url} should not be cluster-local"
+        );
+    }
+}
+
+// ---- registry_check_base_url ----
+
+#[test]
+fn registry_check_base_url_uses_plain_http_for_internal_url() {
+    assert_eq!(
+        registry_check_base_url(
+            Some("registry.default.svc.cluster.local:5000"),
+            Some("registry.example.com"),
+        ),
+        Some("http://registry.default.svc.cluster.local:5000".to_string())
+    );
+}
+
+#[test]
+fn registry_check_base_url_uses_https_for_public_hostname() {
+    assert_eq!(
+        registry_check_base_url(None, Some("registry.example.com/")),
+        Some("https://registry.example.com".to_string())
+    );
+}
+
+#[test]
+fn registry_check_base_url_uses_plain_http_for_cluster_local_public_url() {
+    assert_eq!(
+        registry_check_base_url(
+            None,
+            Some("deckwatch-registry.deckwatch.svc.cluster.local:5000")
+        ),
+        Some("http://deckwatch-registry.deckwatch.svc.cluster.local:5000".to_string())
+    );
+}
+
+#[test]
+fn registry_check_base_url_keeps_an_explicit_scheme() {
+    assert_eq!(
+        registry_check_base_url(None, Some("http://registry.example.com")),
+        Some("http://registry.example.com".to_string())
+    );
+    assert_eq!(
+        registry_check_base_url(Some("https://registry.internal.example.com"), None),
+        Some("https://registry.internal.example.com".to_string())
+    );
+}
+
+#[test]
+fn registry_check_base_url_none_without_urls() {
+    assert_eq!(registry_check_base_url(None, None), None);
 }
 
 // ---- job naming conventions ----

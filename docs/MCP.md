@@ -608,17 +608,12 @@ mcp-k8s that exports the same histogram to the same Prometheus doesn't show
 up in deckwatch's panels. Pick deckwatch's job there, and save the dashboard,
 if it isn't `deckwatch`.
 
-`service.instance.id` becomes the `instance` label, and deckwatch doesn't set
-one. With more than one replica, give each pod its own, so their series don't
-overwrite each other:
-
-```yaml
-# Helm values
-telemetry:
-  otlp:
-    resourceAttributes:
-      service.instance.id: $(POD_NAME)
-```
+`service.instance.id` becomes the `instance` label. deckwatch sets it to the
+pod name (the `POD_NAME` variable, which the chart sets), so with more than one
+replica, each pod's series stay apart. Without `POD_NAME` it uses `HOSTNAME`,
+and without either, a random UUID chosen at startup. A `service.instance.id`
+you set in `OTEL_RESOURCE_ATTRIBUTES` (Helm
+`telemetry.otlp.resourceAttributes`) still wins.
 
 **2. Import the dashboards.** In Grafana, **Dashboards → New → Import**,
 upload each file from `dashboards/` and pick your Prometheus data source:

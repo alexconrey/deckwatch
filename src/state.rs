@@ -24,11 +24,13 @@ pub struct AppState {
     pub settings_namespace: String,
     pub settings_configmap_name: String,
     pub entitlements: std::sync::Arc<crate::license::Entitlements>,
-    /// In-cluster URL of the embedded OCI registry, if enabled. Consumed
-    /// by both the settings handler (auto-populates the built-in
-    /// registries dropdown) and by watcher.rs (decides whether kaniko
-    /// needs `--insecure` for pushes to the local registry).
+    /// URL of the embedded OCI registry, if enabled. Consumed by both the
+    /// settings handler (auto-populates the built-in registries dropdown)
+    /// and by watcher.rs (decides whether Kaniko and crane need plain HTTP).
     pub registry_public_url: Option<String>,
+    /// In-cluster address Kaniko pushes to over plain HTTP, only when
+    /// `DECKWATCH_REGISTRY_INTERNAL_URL` is set (never defaulted to the
+    /// public URL, which is often HTTPS).
     pub registry_internal_url: Option<String>,
     pub registry_enabled: bool,
     /// Per-namespace rate limiter for AI-agent jobs (diagnostics + ai-fix).
