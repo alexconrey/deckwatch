@@ -364,6 +364,14 @@ async fn the_duration_metric_names_every_tool_call_and_its_outcome() {
             Some("permission_denied"),
             "denied",
         ),
+        // mcp-k8s's workload policy refuses this one inside the library
+        (
+            "create_service",
+            json!({"namespace": "prod", "name": "web", "type": "LoadBalancer"}),
+            "write",
+            Some("permission_denied"),
+            "denied",
+        ),
     ];
     for (tool, args, action, error_type, decision) in cases {
         let (_, captured) = capture(post(&state, HeaderMap::new(), call(tool, args))).await;
