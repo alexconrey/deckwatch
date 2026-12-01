@@ -112,9 +112,13 @@ deckwatch's own tools, which the guardrails don't check.) Some details:
   can't change a Deployment's annotations; it runs the plugins with the ones
   the Deployment has.
 - A Deployment created over MCP gets mcp-k8s's secure defaults before the
-  plugins run, such as `automountServiceAccountToken: false` when the call
-  names no service account. A plugin that binds the pod to a ServiceAccount
-  doesn't change that.
+  plugins run. One of them leaves out the ServiceAccount token
+  (`automountServiceAccountToken: false`) when the call names no service
+  account; when a plugin binds the pods to one, deckwatch mounts its token, as
+  the REST API does, unless the call set `automount_service_account_token`.
+- A `service_account`-only `update_deployment` is deckwatch's own patch, which
+  the guardrails don't check, with or without plugins; the plugins run on it
+  too.
 - An update the plugins take part in is retried from the start, plugins
   included, when the Deployment changes between mcp-k8s's dry run and the write.
 

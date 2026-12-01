@@ -339,11 +339,10 @@ asks for a raw manifest to be applied.
 - **`exec_pod`.** Deckwatch serves its own non-interactive `exec_pod`, so
   mcp-k8s 0.7's exec limits (a 60 s timeout, a 1 MiB cap per output stream,
   and refusing pods with node-level access) don't apply to it yet.
-- **`update_deployment` with only `service_account`, with no plugin
-  loaded.** Deckwatch's `update_deployment` hands every other field to
-  mcp-k8s, which checks the result; a `service_account`-only update sets
-  `serviceAccountName` itself. With plugins loaded, it goes through mcp-k8s's
-  checks like any other update.
+- **`update_deployment` with only `service_account`.** Deckwatch's
+  `update_deployment` hands every other field to mcp-k8s, which checks the
+  result; a `service_account`-only update sets `serviceAccountName` itself
+  (with the plugins' changes, when plugins are loaded).
 - **Kubernetes RBAC is the hard boundary.** The guardrails keep the
   agent-facing tools within sensible limits; they don't replace the RBAC of
   deckwatch's service account, Pod Security Admission or an admission policy
