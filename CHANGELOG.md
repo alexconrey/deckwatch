@@ -390,7 +390,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   message, and what deckwatch sends plugins, stores and serves is byte for
   byte the same. Only a few `plugin.output_invalid` messages read
   differently: they name the SDK's `EnvVarSource`, `SecretKeyRef` and
-  `ConfigMapKeyRef`, without deckwatch's `Spec` suffix. (#288)
+  `ConfigMapKeyRef`, without deckwatch's `Spec` suffix. (#434, #288)
 
 ## [0.7.0] - 2026-11-25
 
