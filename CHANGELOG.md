@@ -108,7 +108,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   pick it in their new **Job (OTLP)** variable. With more than one replica,
   give each pod its own `service.instance.id`, for example
   `telemetry.otlp.resourceAttributes` `service.instance.id: $(POD_NAME)`. See
-  [docs/MCP.md](docs/MCP.md#metrics-in-grafana). (#PRNUM, #398)
+  [docs/MCP.md](docs/MCP.md#metrics-in-grafana). (#427, #398)
 - **Compiled plugins are cached only if `DECKWATCH_CACHE_DIR` is set.**
   extism used to cache them in wasmtime's default directory under `$HOME`
   (`$HOME/.cache/wasmtime`, or `$XDG_CACHE_HOME/wasmtime`), and when it
@@ -201,7 +201,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `https://`, no credentials, query or fragment) and the uid like Grafana
   checks one. Both apply as soon as they are saved, and every change is
   audit-logged. `/settings?section=observability` opens that section. See
-  [docs/MCP.md](docs/MCP.md#mcp-activity-page). (#PRNUM)
+  [docs/MCP.md](docs/MCP.md#mcp-activity-page). (#427)
 - **OTLP endpoints for deckwatch's own telemetry in Settings →
   Observability:** `observability.otlp_endpoint`, an OpenTelemetry
   Collector's OTLP/HTTP base URL for traces and logs, and
@@ -253,7 +253,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
     time range.
 
   The dashboards' uids are unchanged, and the Helm chart doesn't change.
-  (#PRNUM, #398)
+  (#427, #398)
 - **The OpenTelemetry Collector plugin is retired.** deckwatch-plugin-otel's
   repository is going away, so remove the plugin under **Settings → Plugins**
   if you installed it. [docs/TRACING.md](docs/TRACING.md) no longer describes
@@ -284,7 +284,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   Added). The page keeps its audit trail of changes and denials, which comes
   from deckwatch's database and needs no Prometheus. `GET
   /api/prometheus/query_range`, behind the per-workload resource charts, is
-  unchanged. (#PRNUM, #398)
+  unchanged. (#427, #398)
 
 ### Fixed
 
@@ -293,7 +293,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   gauges with the same value, and the panels added them up. They now take one
   copy (`max`) before adding up namespaces, and the infrastructure
   dashboard's loaded-plugins stat does the same. Active SSE connections,
-  which are each replica's own, are now added up across replicas. (#PRNUM,
+  which are each replica's own, are now added up across replicas. (#427,
   #397)
 - **Plugin calls no longer stall the server, so the pod stops restarting.**
   Plugins ran on the async runtime's worker threads, and a container CPU
@@ -345,7 +345,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `mcp_k8s_tool_call_duration_seconds`, which deckwatch's `/metrics` still
   exposes; mcp-k8s 0.8 removes them. Dashboards should move to the
   OpenTelemetry metric `mcp.server.operation.duration`, as the bundled ones
-  have (see Changed). (#403, #PRNUM)
+  have (see Changed). (#403, #427)
 
 ### Internal and CI
 
@@ -357,7 +357,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `mcp_k8s_decision="denied"`, and that cluster-wide gauges are taken with
   `max`. An MCP test checks, through the real `/mcp` handler, that every tool
   call is one `tools/call` observation of the duration histogram with its
-  tool, action, error type and decision. (#PRNUM)
+  tool, action, error type and decision. (#427)
 
 ## [0.7.0] - 2026-11-25
 
