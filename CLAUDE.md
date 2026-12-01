@@ -415,6 +415,15 @@ plugins.
   Plugins tab) are stored, but neither path reads them.
 - Plugin output can include Kubernetes objects of any kind. Deckwatch
   server-side-applies them with its own credentials.
+- **Wire types** (`PluginContext`, `PluginResult`, `PluginMetadata`, the
+  provision and deprovision requests and results, `PluginEvent`,
+  `SidecarSpec`, ...) are deckwatch-plugin-sdk's, a git dependency pinned by
+  tag in `Cargo.toml`. `src/plugins.rs` re-exports them, so code names them
+  `crate::plugins::*`; don't copy or redefine them there. Host-only types
+  (`LoadedPlugin`, `ValidationResult`, `CallOutcome`, ...) stay in deckwatch.
+  `src/plugins_contract_tests.rs` pins the wire format: when bumping the tag,
+  keep it passing and add new fields to its samples. The SDK's enums are
+  `#[non_exhaustive]`, so a `match` on one needs a `_` arm.
 
 Key files: `src/plugins.rs` (fetch, execute, merge), `src/handlers/plugins.rs`
 (`/api/plugins`), `src/handlers/applications.rs` (associations),

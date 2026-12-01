@@ -96,6 +96,12 @@ rand = "0.10"
 
 # WASM plugin host — executes external plugins fetched from Git repos.
 extism = "1.41"
+# The plugin wire types (PluginContext, PluginResult, PluginMetadata, ...),
+# from the crate plugins are built with; src/plugins.rs re-exports them.
+# Types only: its dependencies are serde and serde_json, and its one
+# wasm-only item (`now()`) isn't compiled for the host. When bumping the tag,
+# src/plugins_contract_tests.rs shows what changed on the wire.
+deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.10.1" }
 
 [dev-dependencies]
 tempfile = "3"

@@ -2861,9 +2861,9 @@ async fn reconcile_pending_resources(state: &AppState) {
         let should_update = match result.status {
             crate::plugins::ProvisioningStatus::Available
             | crate::plugins::ProvisioningStatus::Failed => true,
-            crate::plugins::ProvisioningStatus::Pending => {
-                keys_after > keys_before || !is_pending(&new_state_json)
-            }
+            // Pending, and any status a newer SDK adds (the enum is
+            // `#[non_exhaustive]`).
+            _ => keys_after > keys_before || !is_pending(&new_state_json),
         };
         if !should_update {
             continue;
