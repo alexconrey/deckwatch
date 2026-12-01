@@ -1104,24 +1104,6 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AuditResponse" }
         "400": { description: Invalid order, cursor or since }
-  /api/prometheus/mcp_activity:
-    get:
-      tags: [MCP, Metrics]
-      summary: MCP tool call metrics for the MCP activity page
-      description: |
-        deckwatch's own MCP metrics (`deckwatch_mcp_tool_calls_total`,
-        `mcp_k8s_tool_calls_total` and their duration histograms) from the Prometheus
-        at `PROMETHEUS_URL`, through fixed queries. Without Prometheus, or when a
-        query fails, the response is 200 with `unavailable_reason` set and no data.
-        Sums every deckwatch instance that Prometheus scrapes.
-      parameters:
-        - { name: window, in: query, schema: { type: string, enum: [1h, 24h, 7d], default: 24h } }
-      responses:
-        "200":
-          description: Series and per-tool totals for the window
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/McpActivityResponse" }
   /metrics:
     get:
       tags: [Metrics]
@@ -1197,38 +1179,6 @@ components:
         session_id: { type: string }
         trace_id: { type: string, description: Present when deckwatch exports traces }
         duration_ms: { type: integer }
-    TimePoint:
-      type: object
-      required: [t, v]
-      properties:
-        t: { type: integer, description: Milliseconds since the epoch }
-        v: { type: number }
-    LabeledSeries:
-      type: object
-      required: [label, points]
-      properties:
-        label: { type: string, description: "The call outcome: ok, error or denied" }
-        points: { type: array, items: { $ref: "#/components/schemas/TimePoint" } }
-    ToolActivity:
-      type: object
-      required: [tool, calls, errors, denied]
-      properties:
-        tool: { type: string }
-        calls: { type: number, description: Calls in the window (Prometheus increase, so not always whole) }
-        errors: { type: number }
-        denied: { type: number }
-        p95_seconds: { type: number, nullable: true }
-    McpActivityResponse:
-      type: object
-      required: [window_seconds, step_seconds, calls_per_minute, apply_manifest_per_minute, p95_seconds, tools]
-      properties:
-        window_seconds: { type: integer }
-        step_seconds: { type: integer }
-        calls_per_minute: { type: array, items: { $ref: "#/components/schemas/LabeledSeries" } }
-        apply_manifest_per_minute: { type: array, items: { $ref: "#/components/schemas/LabeledSeries" } }
-        p95_seconds: { type: array, items: { $ref: "#/components/schemas/TimePoint" } }
-        tools: { type: array, maxItems: 25, items: { $ref: "#/components/schemas/ToolActivity" } }
-        unavailable_reason: { type: string, description: "Set when Prometheus isn't configured or a query failed" }
     Health:
       type: object
       properties:
