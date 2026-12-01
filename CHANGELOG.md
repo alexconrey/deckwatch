@@ -439,6 +439,22 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **The chart's rollouts no longer hang on the filesystem registry's
+  ReadWriteOnce PVC.** The chart ran one replica with the Recreate strategy
+  only while it mounted the SQLite data volume. With the registry on
+  filesystem storage and no data volume (a Postgres or MySQL `database.url`,
+  or `database.persistence.enabled: false`), it used `replicaCount` and a
+  rolling update, so a new pod scheduled on another node waited for the
+  volume the old pod still held (Multi-Attach) and the rollout never
+  finished. Now the chart runs one replica with Recreate whenever it mounts
+  the data volume or a registry PVC that isn't ReadWriteMany, and
+  `replicaCount` is ignored then; for more replicas, set
+  `registry.accessMode: ReadWriteMany` or use S3 storage. The chart creates
+  the same PVCs as before, and the default install renders as before. The
+  `values.yaml` comments for `database.persistence` now say that the volume
+  at `/data` also holds uploaded plugins, which are lost on restart without
+  it, and that with `database.urlFromSecret` the chart keeps the volume
+  unless `persistence.enabled` is `false`.
 - **Saving a Deployment's pod labels and annotations, or its node affinity,
   no longer removes its container's CPU and memory requests and limits.** The
   REST update replaced the first container's resources on every call, so a
