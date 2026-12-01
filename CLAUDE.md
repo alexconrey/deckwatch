@@ -189,6 +189,12 @@ paths reach the same data:
 deployment image references). On production (EKS) the kubelet can
 resolve `.svc.cluster.local` natively, so no split is needed.
 
+Builds reach the internal URL over plain HTTP, and the public URL over
+plain HTTP only when it's in-cluster or local (`check_plain_http_registry`
+in `watcher.rs`). Any other public URL is an ingress with TLS. Never mark
+an HTTPS registry insecure: Kaniko then races `http://` against `https://`,
+and an HTTP-to-HTTPS redirect breaks its pushes (#419).
+
 ### Frontend dev (standalone)
 
 ```bash

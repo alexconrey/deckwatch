@@ -134,6 +134,14 @@ Changes merged since the last release are listed under `[Unreleased]`.
   manage deckwatch's RBAC yourself, add them, or applications with
   OpenTelemetry injection on (see Added) leave their StatefulSets out, and
   deckwatch logs a warning every 10 minutes. (#398, #404)
+- **A public registry hostname without TLS now needs `registry.internalUrl`.**
+  Builds push to `registry.publicUrl` over HTTPS unless it's in-cluster or
+  local (a Service name, `localhost`, an IP). If yours is a hostname that
+  serves the registry over plain HTTP, such as an ingress without TLS, set
+  `registry.internalUrl`, to the registry Service
+  (`<release>-registry.<ns>.svc.cluster.local:5000`) or to the same hostname.
+  The chart's default (no `publicUrl`) and ingresses with TLS need no change.
+  (#419, #428)
 
 ### Security
 
@@ -288,6 +296,19 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **Builds no longer fail now and then with `NAME_UNKNOWN: unknown route`
+  when the registry is behind an ingress with TLS.** deckwatch passed Kaniko
+  `--insecure-registry`, and crane `--insecure`, for the public registry URL
+  as well as for an in-cluster one. Kaniko then also tried `http://`
+  whenever `https://` took more than 300 ms to answer. When `http://`
+  answered first, the ingress's redirect to HTTPS turned the layer upload
+  `POST` into a `GET`, which the registry doesn't serve. Builds now use plain
+  HTTP only for `registry.internalUrl` and for a public URL that is
+  in-cluster or local, and reach any other public URL over HTTPS, as does
+  the check that a pushed image can be pulled. With both URLs set, as in the
+  k3d setup, pushes to the internal URL now get `--insecure-registry`, which
+  they didn't before. See
+  [docs/REGISTRY.md](docs/REGISTRY.md#plain-http-or-https). (#419, #428)
 - **The overview dashboard counts managed deployments, ingresses and GitOps
   watchers once, however many replicas run.** Every replica exports these
   gauges with the same value, and the panels added them up. They now take one

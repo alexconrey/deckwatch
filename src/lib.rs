@@ -135,6 +135,7 @@ pub async fn run() {
     // Rate limiter is retained in AppState but no longer enforced in handlers.
     // It can be re-enabled as a future business feature.
     let ai_rate_limiter = RateLimiter::default();
+    let (registry_public_url, registry_internal_url) = registry_urls(&config);
 
     let state = AppState {
         kube_client,
@@ -144,20 +145,8 @@ pub async fn run() {
         }),
         settings_configmap_name: config.settings_configmap_name.clone(),
         entitlements: std::sync::Arc::new(crate::license::Entitlements::community()),
-        registry_public_url: if config.registry_public_url.is_empty() {
-            None
-        } else {
-            Some(config.registry_public_url.clone())
-        },
-        registry_internal_url: if config.registry_internal_url.is_empty() {
-            if config.registry_public_url.is_empty() {
-                None
-            } else {
-                Some(config.registry_public_url.clone())
-            }
-        } else {
-            Some(config.registry_internal_url.clone())
-        },
+        registry_public_url,
+        registry_internal_url,
         registry_enabled: config.registry_enabled,
         ai_rate_limiter,
         db,
@@ -248,6 +237,18 @@ pub async fn run() {
 
     tracing::info!(%addr, "listening");
     axum::serve(listener, app).await.expect("server error");
+}
+
+/// The embedded registry's public and internal URLs, `None` when unset. The
+/// internal URL isn't defaulted to the public one: builds reach an internal
+/// URL over plain HTTP, and the public URL is often HTTPS behind an ingress
+/// (#419).
+fn registry_urls(config: &Config) -> (Option<String>, Option<String>) {
+    let set = |url: &str| (!url.is_empty()).then(|| url.to_string());
+    (
+        set(&config.registry_public_url),
+        set(&config.registry_internal_url),
+    )
 }
 
 /// The plugin telemetry handle for `AppState`. It carries the time limit of

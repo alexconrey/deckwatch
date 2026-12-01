@@ -580,27 +580,95 @@ fn rewrite_registry_url(
     }
 }
 
-/// Return `true` when the destination points at the embedded deckwatch
-/// registry, which speaks plain HTTP and needs `--insecure-registry`.
-fn is_internal_registry(state: &AppState, kaniko_destination: &str) -> bool {
-    check_internal_registry(
-        state.registry_public_url.as_deref(),
+/// Return `true` when Kaniko and crane must reach `kaniko_destination` over
+/// plain HTTP (`--insecure-registry` and `--insecure`).
+fn is_plain_http_registry(state: &AppState, kaniko_destination: &str) -> bool {
+    check_plain_http_registry(
         state.registry_internal_url.as_deref(),
+        state.registry_public_url.as_deref(),
         kaniko_destination,
     )
 }
 
-/// Pure helper: returns true when `kaniko_destination` starts with the
-/// public or internal registry URL prefix.
-fn check_internal_registry(
-    public_url: Option<&str>,
+/// Pure helper: whether `destination` is on a registry address that serves
+/// plain HTTP.
+///
+/// The embedded registry serves plain HTTP itself, so that's true for the
+/// internal URL (the in-cluster address Kaniko pushes to) and for a public
+/// URL that is in-cluster or local too, like the chart's default
+/// `<release>-registry.<namespace>.svc.cluster.local:5000`. Any other public
+/// URL is a hostname behind an ingress, served over HTTPS.
+///
+/// Marking an HTTPS registry insecure isn't harmless. go-containerregistry
+/// then pings `http://` as well when `https://` is slow to answer, and uses
+/// whichever answers first. If the ingress redirects HTTP to HTTPS and
+/// `http://` wins, Go re-sends the blob upload `POST` as a `GET`, and the
+/// push fails with `NAME_UNKNOWN: unknown route` (#419).
+fn check_plain_http_registry(
     internal_url: Option<&str>,
-    kaniko_destination: &str,
+    public_url: Option<&str>,
+    destination: &str,
 ) -> bool {
-    public_url
-        .or(internal_url)
-        .map(|url| kaniko_destination.starts_with(url))
-        .unwrap_or(false)
+    if internal_url.is_some_and(|url| is_on_registry(destination, url)) {
+        return true;
+    }
+    public_url.is_some_and(|url| is_on_registry(destination, url) && is_cluster_local_host(url))
+}
+
+/// Whether the image or repository reference `reference` is on the registry
+/// at `registry_url`: equal to it, or below it at a `/`.
+fn is_on_registry(reference: &str, registry_url: &str) -> bool {
+    let registry_url = registry_url.trim_end_matches('/');
+    !registry_url.is_empty()
+        && reference
+            .strip_prefix(registry_url)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether the host of `registry_url` (`host[:port][/path]`) is only
+/// reachable in the cluster or on the node: a Service name (a single label,
+/// or ending in `.svc` or `.cluster.local`), `localhost`, or an IP address.
+fn is_cluster_local_host(registry_url: &str) -> bool {
+    let without_scheme = registry_url
+        .split_once("://")
+        .map_or(registry_url, |(_scheme, rest)| rest);
+    let authority = without_scheme.split('/').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        // [IPv6]:port
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _port)| host),
+    };
+    let host = host.to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || !host.contains('.')
+        || host.ends_with(".svc")
+        || host.ends_with(".cluster.local")
+}
+
+/// Base URL for checking that a pushed image can be pulled: the internal URL
+/// when one is set (in-cluster, and it avoids hairpin NAT), otherwise the
+/// public URL. Plain HTTP for the internal URL and for a cluster-local public
+/// URL, HTTPS for any other public URL. A URL that names its scheme keeps it.
+fn registry_check_base_url(internal_url: Option<&str>, public_url: Option<&str>) -> Option<String> {
+    let (url, internal) = match (internal_url, public_url) {
+        (Some(url), _) => (url, true),
+        (None, Some(url)) => (url, false),
+        (None, None) => return None,
+    };
+    let url = url.trim_end_matches('/');
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Some(url.to_string());
+    }
+    let scheme = if internal || is_cluster_local_host(url) {
+        "http"
+    } else {
+        "https"
+    };
+    Some(format!("{scheme}://{url}"))
 }
 
 /// Create a Kubernetes Job and wait for any prior Job with the same name to
@@ -682,7 +750,7 @@ async fn trigger_build(
         format!("git://{auth_user}:{token}@{repo_no_scheme}#refs/heads/{branch}")
     };
 
-    let internal_registry = is_internal_registry(state, &kaniko_destination);
+    let plain_http = is_plain_http_registry(state, &kaniko_destination);
     let registry_host = kaniko_destination.split('/').next().unwrap_or("");
 
     let jobs_api = state.jobs_api(ns)?;
@@ -713,7 +781,7 @@ async fn trigger_build(
             args.push("--cache=true".to_string());
         }
 
-        if internal_registry && !registry_host.is_empty() {
+        if plain_http && !registry_host.is_empty() {
             args.push(format!("--insecure-registry={registry_host}"));
         }
 
@@ -815,7 +883,7 @@ async fn create_manifest_job(
 
     let oci_repo = &config.oci_repository;
     let kaniko_destination = resolve_kaniko_destination(state, oci_repo);
-    let internal_registry = is_internal_registry(state, &kaniko_destination);
+    let plain_http = is_plain_http_registry(state, &kaniko_destination);
 
     let manifest_job_name = format!("{build_group}-manifest");
 
@@ -841,7 +909,7 @@ async fn create_manifest_job(
     crane_args.push("--tag".to_string());
     crane_args.push(manifest_tag.clone());
 
-    if internal_registry {
+    if plain_http {
         crane_args.push("--insecure".to_string());
     }
 
@@ -1094,23 +1162,11 @@ async fn verify_image_available(http: &reqwest::Client, state: &AppState, image_
         }
     };
 
-    // Prefer the internal URL for the check (avoids hairpin NAT), fall back
-    // to the public URL.
-    let base_url = state
-        .registry_internal_url
-        .as_deref()
-        .or(state.registry_public_url.as_deref());
-
-    let base_url = match base_url {
-        Some(u) => u.trim_end_matches('/'),
-        None => return true,
-    };
-
-    // Ensure the base URL has a scheme so reqwest can parse it.
-    let base_url = if base_url.starts_with("http://") || base_url.starts_with("https://") {
-        base_url.to_string()
-    } else {
-        format!("http://{base_url}")
+    let Some(base_url) = registry_check_base_url(
+        state.registry_internal_url.as_deref(),
+        state.registry_public_url.as_deref(),
+    ) else {
+        return true;
     };
 
     let url = format!("{base_url}/v2/{name}/manifests/{tag}");

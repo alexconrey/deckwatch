@@ -114,11 +114,13 @@ pub struct Config {
     #[arg(long, env = "DECKWATCH_REGISTRY_PUBLIC_URL", default_value = "")]
     pub registry_public_url: String,
 
-    /// In-cluster registry URL that Kaniko uses to push built images.
-    /// Defaults to the same value as `registry_public_url`. Set this when
-    /// the kubelet pull URL differs from the in-cluster push URL (e.g.
-    /// k3d NodePort setups where push goes to the ClusterIP Service but
-    /// pull goes through localhost:nodePort).
+    /// In-cluster registry URL that Kaniko pushes built images to, over plain
+    /// HTTP. When empty, Kaniko pushes to `registry_public_url`: over plain
+    /// HTTP if that's in-cluster or local (a Service name, `localhost`, an
+    /// IP), otherwise over HTTPS. Set this when the kubelet pull URL differs
+    /// from the in-cluster push URL (e.g. k3d NodePort setups where push goes
+    /// to the ClusterIP Service but pull goes through localhost:nodePort), or
+    /// when a public hostname serves the registry without TLS.
     #[arg(long, env = "DECKWATCH_REGISTRY_INTERNAL_URL", default_value = "")]
     pub registry_internal_url: String,
 
