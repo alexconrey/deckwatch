@@ -307,6 +307,27 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **MCP `create_deployment`, `update_deployment` and `create_application`
+  now run plugins, as the web UI and REST API do.** No MCP write ran them, so
+  a Deployment an agent created or updated got no plugin env vars, sidecars,
+  init containers, ServiceAccount or Kubernetes objects until it was next
+  saved in the UI. Now the plugins run on the Deployment before it is written,
+  and their changes go out in the same write, so it rolls out once. mcp-k8s
+  still builds the Deployment (for an update, its patch) and checks it
+  against the guardrails first: a call they refuse runs no plugin, and what
+  the plugins add is checked too. The tools' results end with the plugin
+  events, inside the untrusted-content fence, and plugin status, Kubernetes
+  Events, objects and ServiceAccounts are handled as for the REST API. With no
+  plugin loaded, the tools behave as before; with plugins loaded, a
+  `service_account`-only `update_deployment` goes through mcp-k8s's checks
+  like any other update. An application's starter Deployment, from the UI as
+  well as over MCP, now runs plugins too, and
+  `POST /api/namespaces/{ns}/applications` returns their `plugin_events`.
+  The YAML editor, kubectl, GitOps, `apply_manifest` and the actions that
+  change one thing (scale, restart, rollback, labels, ...) still don't run
+  plugins. See
+  [docs/PLUGINS.md](docs/PLUGINS.md#which-writes-run-plugins). (Part of
+  #283, #436)
 - **Builds no longer fail now and then with `NAME_UNKNOWN: unknown route`
   when the registry is behind an ingress with TLS.** deckwatch passed Kaniko
   `--insecure-registry`, and crane `--insecure`, for the public registry URL
