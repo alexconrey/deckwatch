@@ -1099,37 +1099,54 @@ pub async fn apply_plugins(
 
 /// Create or patch the ServiceAccounts plugins asked for (`WantsServiceAccount`
 /// from `apply()` or `provision()`) in `namespace`, through deckwatch's own
-/// ServiceAccount handler: plugins never create ServiceAccounts themselves.
-/// Failures never fail the request; each is returned as a
-/// `plugin.k8s_apply_failed` event against the plugin that asked, and logged.
+/// ServiceAccount handler, which sets the labels and only ever adds the IRSA
+/// annotation. The namespace's `default` ServiceAccount is refused: every pod
+/// that doesn't name a ServiceAccount runs as it, so a plugin's IAM role on it
+/// would reach all of them.
+///
+/// Nothing here fails the request. Each refusal (`plugin.policy_rejected`) and
+/// failure (`plugin.k8s_apply_failed`) is returned as an error event against
+/// the plugin that asked, and logged.
 pub async fn apply_plugin_service_accounts(
     accounts: &[PluginServiceAccount],
     namespace: &str,
     kube_client: &kube::Client,
     telemetry: &PluginTelemetry,
 ) -> Vec<PluginEventReport> {
+    use crate::handlers::serviceaccounts::{ensure_service_account, DEFAULT_SERVICE_ACCOUNT};
+
     let mut failures = Vec::new();
     for account in accounts {
         let name = &account.wanted.name;
-        let Err(e) = crate::handlers::serviceaccounts::ensure_service_account(
-            kube_client,
-            namespace,
-            name,
-            &account.wanted.irsa_role_arn,
-        )
-        .await
-        else {
-            metrics::record_plugin_k8s_resource("ServiceAccount", "ok");
-            continue;
+        let (code, message) = if name == DEFAULT_SERVICE_ACCOUNT {
+            (
+                codes::POLICY_REJECTED,
+                refused_default_service_account(namespace),
+            )
+        } else {
+            match ensure_service_account(
+                kube_client,
+                namespace,
+                name,
+                &account.wanted.irsa_role_arn,
+            )
+            .await
+            {
+                Ok(()) => {
+                    metrics::record_plugin_k8s_resource("ServiceAccount", "ok");
+                    continue;
+                }
+                Err(e) => {
+                    metrics::record_plugin_k8s_resource("ServiceAccount", "error");
+                    (
+                        codes::K8S_APPLY_FAILED,
+                        format!("failed to create or patch ServiceAccount {name}: {e}"),
+                    )
+                }
+            }
         };
-        metrics::record_plugin_k8s_resource("ServiceAccount", "error");
-        metrics::record_plugin_error(&account.plugin, "k8s_apply_failed");
-        let mut event = host_event(
-            EventSeverity::Error,
-            codes::K8S_APPLY_FAILED,
-            format!("failed to create or patch ServiceAccount {name}: {e}"),
-            &account.scrubber,
-        );
+        metrics::record_plugin_error(&account.plugin, codes::metric_label(code));
+        let mut event = host_event(EventSeverity::Error, code, message, &account.scrubber);
         event.object = Some(plugin_events::sanitize_object_ref(
             &KubernetesObjectRef {
                 api_version: "v1".into(),
@@ -1184,11 +1201,25 @@ pub async fn apply_provision_objects<T>(
     failures
 }
 
+/// The message for a plugin that tried to change `namespace`'s `default`
+/// ServiceAccount, through a request or a raw object.
+fn refused_default_service_account(namespace: &str) -> String {
+    format!(
+        "refused ServiceAccount default in namespace {namespace}: plugins can't change a \
+         namespace's default ServiceAccount, which every pod that doesn't name a \
+         ServiceAccount runs as. Ask for a ServiceAccount of the plugin's own."
+    )
+}
+
 /// Apply a list of Kubernetes resources collected from plugins via server-side
 /// apply. Called after the deployment is committed; failures never fail the
 /// request. Each failure (a CRD that isn't installed, a rejected object) is
 /// returned as a `plugin.k8s_apply_failed` event against the plugin that
 /// asked for the object, and logged.
+///
+/// A `v1` ServiceAccount named `default` is refused in any namespace, as a
+/// `plugin.policy_rejected` error event, for the reason
+/// [`apply_plugin_service_accounts`] refuses one.
 pub async fn apply_kubernetes_resources(
     resources: &[PluginK8sResource],
     kube_client: &kube::Client,
@@ -1209,38 +1240,50 @@ pub async fn apply_kubernetes_resources(
             field("/kind"),
             field("/metadata/name"),
         );
-        match apply_one_resource(manifest, kube_client).await {
-            Ok(()) => metrics::record_plugin_k8s_resource(&kind, "ok"),
-            Err(e) => {
-                metrics::record_plugin_k8s_resource(&kind, "error");
-                metrics::record_plugin_error(&resource.plugin, "k8s_apply_failed");
-                let mut event = host_event(
-                    EventSeverity::Error,
-                    codes::K8S_APPLY_FAILED,
-                    format!("failed to apply {kind} {name}: {e:#}"),
-                    &resource.scrubber,
-                );
-                event.object = Some(plugin_events::sanitize_object_ref(
-                    &KubernetesObjectRef {
-                        api_version,
-                        kind,
-                        name,
-                    },
-                    &resource.scrubber,
-                ));
-                telemetry.log_events(
-                    &resource.plugin,
-                    resource.export.as_str(),
-                    std::slice::from_ref(&event),
-                );
-                failures.push(PluginEventReport {
-                    plugin: resource.plugin.clone(),
-                    export: resource.export.as_str().to_string(),
-                    event,
-                    trace_id: resource.trace_id.clone(),
-                });
+        let is_default_service_account = api_version == "v1"
+            && kind == "ServiceAccount"
+            && name == crate::handlers::serviceaccounts::DEFAULT_SERVICE_ACCOUNT;
+        let (code, message) = if is_default_service_account {
+            (
+                codes::POLICY_REJECTED,
+                refused_default_service_account(&field("/metadata/namespace")),
+            )
+        } else {
+            match apply_one_resource(manifest, kube_client).await {
+                Ok(()) => {
+                    metrics::record_plugin_k8s_resource(&kind, "ok");
+                    continue;
+                }
+                Err(e) => {
+                    metrics::record_plugin_k8s_resource(&kind, "error");
+                    (
+                        codes::K8S_APPLY_FAILED,
+                        format!("failed to apply {kind} {name}: {e:#}"),
+                    )
+                }
             }
-        }
+        };
+        metrics::record_plugin_error(&resource.plugin, codes::metric_label(code));
+        let mut event = host_event(EventSeverity::Error, code, message, &resource.scrubber);
+        event.object = Some(plugin_events::sanitize_object_ref(
+            &KubernetesObjectRef {
+                api_version,
+                kind,
+                name,
+            },
+            &resource.scrubber,
+        ));
+        telemetry.log_events(
+            &resource.plugin,
+            resource.export.as_str(),
+            std::slice::from_ref(&event),
+        );
+        failures.push(PluginEventReport {
+            plugin: resource.plugin.clone(),
+            export: resource.export.as_str().to_string(),
+            event,
+            trace_id: resource.trace_id.clone(),
+        });
     }
     failures
 }

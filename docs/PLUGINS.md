@@ -34,7 +34,7 @@ Deckwatch supports external plugins — compiled WASM binaries hosted in Git rep
 | Kubernetes resource creation | Shipped | CRDs, ExternalSecrets, CronJobs, etc. via server-side apply |
 | Kubernetes object deletion on deprovision | Shipped (SDK v0.10.0) | `deprovision()` returns `delete_kubernetes_resources`; deckwatch deletes ServiceAccounts and Jobs in the application's namespace. See [Deleting Kubernetes objects on deprovision](#deleting-kubernetes-objects-on-deprovision) |
 | ServiceAccount binding | Shipped (SDK v0.3.0) | Plugin declares `service_account_name`; deckwatch sets it on the pod template |
-| ServiceAccounts created by deckwatch | Shipped (SDK v0.10.2 for `provision()`) | Plugins ask with `wants_service_account` (`apply()`) or `wants_service_accounts` (`provision()`); deckwatch creates or patches them. See [Creating ServiceAccounts](#creating-serviceaccounts) |
+| ServiceAccounts created by deckwatch | Shipped (SDK v0.10.2 for `provision()`) | Plugins ask with `wants_service_account` (`apply()`) or `wants_service_accounts` (`provision()`); deckwatch creates or patches them, but never the namespace's `default`. See [Creating ServiceAccounts](#creating-serviceaccounts) |
 | Plugin dependency resolution | Shipped (SDK v0.4.0) | `metadata()` export, `provides`/`depends_on`, topological sort, output threading |
 | Plugin networking (`allowed_hosts`) | Shipped | Controls which URLs the plugin can reach via extism HTTP host function |
 | Plugin config injection (`config` + `inherit_env_keys`) | Shipped | Static config map + live env var passthrough for rotated credentials |
@@ -388,8 +388,9 @@ How deckwatch handles them:
 - New ServiceAccounts are labelled `app.kubernetes.io/managed-by: deckwatch`. An existing one keeps its labels and only gets `eks.amazonaws.com/role-arn` set, when `irsa_role_arn` isn't empty.
 - They're created **before** the result's `kubernetes_resources` are applied, so those objects (a Job) can run as one. That holds on provision, refresh, the background re-poll, and Deployment create and update.
 - A failure doesn't fail the request. It's reported as a `plugin.k8s_apply_failed` error event against the plugin, naming the ServiceAccount, on the plugin's status and in the provision or refresh response.
+- Never the namespace's `default` ServiceAccount. Every pod that doesn't name a ServiceAccount runs as `default`, so an IAM role on it would reach all of them. deckwatch refuses a request for `default`, with or without `irsa_role_arn`, and reports a `plugin.policy_rejected` error event against the plugin instead. The plugin's other ServiceAccounts and objects are still handled.
 
-Prefer these requests to a raw `ServiceAccount` in `kubernetes_resources`, which deckwatch server-side applies as the plugin wrote it.
+Prefer these requests to a raw `ServiceAccount` in `kubernetes_resources`, which deckwatch server-side applies as the plugin wrote it. The one exception is a raw `default` ServiceAccount: deckwatch refuses it in any namespace, with the same `plugin.policy_rejected` event.
 
 ## Deleting Kubernetes objects on deprovision
 
