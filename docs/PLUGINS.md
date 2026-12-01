@@ -92,9 +92,10 @@ rollout):
 
 Every one of them runs the same plugin step, on the Deployment as the write
 leaves it. The plugins see its annotations, including the ones the same
-request sets (`annotations` on the REST create and update, or MCP
-`create_deployment`'s), so a Deployment opted in to a plugin gets the plugin's
-changes in that write (see [Opt-in annotations](#opt-in-annotations)). They
+request sets (`annotations` on the REST create and update, or on MCP
+`create_deployment` and `update_deployment`), so a Deployment opted in to a
+plugin gets the plugin's changes in that write (see
+[Opt-in annotations](#opt-in-annotations)). They
 also see its pod template's labels. Their results are
 handled the same way: the same env vars, sidecars, init containers, volumes and
 ServiceAccount in the Deployment, the same annotations recording them, the same
@@ -113,12 +114,14 @@ loaded, the tools are mcp-k8s's, unchanged. (`create_application` is one of
 deckwatch's own tools, which the guardrails don't check.) Some details:
 
 - `create_deployment` takes the opt-in annotations (`annotations`, the
-  Deployment's, which plugins read) and labels (`labels`). As through the REST
-  API, deckwatch refuses its own [bookkeeping
-  annotations](#annotation-tracking) there, before mcp-k8s runs.
-  `update_deployment` can't change a Deployment's annotations yet; it runs the
-  plugins with the ones the Deployment has. Opt an existing Deployment in with
-  the REST update's `annotations`.
+  Deployment's, which plugins read) and labels (`labels`). `update_deployment`
+  takes `annotations` too (mcp-k8s 0.8.1), merged into the Deployment's, and
+  `pod_annotations`, the pod template's; either can be the only field. The
+  annotations are in mcp-k8s's patch and in the dry run's result the plugins
+  run on, so they act on the new annotations, and a `null` that removes one
+  stays in the patch deckwatch writes. As through the REST API, deckwatch
+  refuses changes to its own [bookkeeping annotations](#annotation-tracking)
+  in both tools, before mcp-k8s runs.
 - A Deployment created over MCP gets mcp-k8s's secure defaults before the
   plugins run. One of them leaves out the ServiceAccount token
   (`automountServiceAccountToken: false`) when the call names no service
@@ -349,10 +352,10 @@ them in the write that should run the plugin, and it acts in that same write:
 ```
 
 **An existing Deployment:** `annotations` in the REST update,
-`PUT /api/namespaces/{ns}/deployments/{name}`. They're merged into the
-Deployment's: a key with a value is added or replaced, a key set to `null` is
-removed, and the others are kept. The update needs no other field, and the
-fields it leaves out are kept:
+`PUT /api/namespaces/{ns}/deployments/{name}`, or in MCP `update_deployment`.
+They're merged into the Deployment's: a key with a value is added or
+replaced, a key set to `null` is removed, and the others are kept. The update
+needs no other field, and the fields it leaves out are kept:
 
 ```bash
 curl -X PUT https://deckwatch.example.com/api/namespaces/my-namespace/deployments/my-app \
@@ -360,7 +363,9 @@ curl -X PUT https://deckwatch.example.com/api/namespaces/my-namespace/deployment
   -d '{"annotations": {"myorg.io/vault": "enabled", "myorg.io/mesh": null}}'
 ```
 
-MCP `update_deployment` can't set the Deployment's annotations yet.
+Over MCP, `update_deployment` with
+`"annotations": {"myorg.io/vault": "enabled", "myorg.io/mesh": null}` does the
+same.
 
 **Not these:** anything named `pod_annotations` (in the REST update, and in
 MCP `create_deployment` and `update_deployment`) and the MCP tool
@@ -400,7 +405,8 @@ Deckwatch records what each plugin injected using deployment-level annotations. 
 These annotations are how deckwatch knows what to clean up if a plugin is disabled and the deployment is next updated.
 
 Changing them through `annotations` is refused, naming the keys: by the REST
-create and update (with 400) and by MCP `create_deployment`. So is changing
+create and update (with 400) and by MCP `create_deployment` and
+`update_deployment`. So is changing
 the annotations deckwatch's reconcilers keep on the workloads they patch:
 `plugins.deckwatch.io/fields-owner`
 ([provisioned resources](DEPLOYMENTS.md#sidecar-containers-plugins)) and

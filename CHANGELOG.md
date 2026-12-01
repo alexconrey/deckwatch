@@ -213,9 +213,20 @@ Changes merged since the last release are listed under `[Unreleased]`.
   (`deckwatch.plugin-env/<plugin>`, `deckwatch.plugin-sidecar/<plugin>`,
   `deckwatch.plugin-sa/<plugin>`, `plugins.deckwatch.io/fields-owner` and
   `observability.deckwatch.io/otel-env`) are refused with 400, naming them,
-  and MCP `create_deployment` refuses them in its `annotations` too. Plugins'
-  opt-in keys aren't refused, under `deckwatch.io/` or `<plugin>.deckwatch.io/`
-  either. See [docs/PLUGINS.md](docs/PLUGINS.md#opt-in-annotations). (#441)
+  and MCP `create_deployment` and `update_deployment` refuse them in their
+  `annotations` too. Plugins' opt-in keys aren't refused, under
+  `deckwatch.io/` or `<plugin>.deckwatch.io/` either. See
+  [docs/PLUGINS.md](docs/PLUGINS.md#opt-in-annotations). (#441)
+- **MCP `update_deployment` takes `annotations`, the Deployment's own**
+  (mcp-k8s v0.8.1), so an agent can opt an existing Deployment in to a plugin
+  in one call. They're merged as through the REST update (`null` removes a
+  key), don't change the pod template by themselves, and can be the only
+  field. With plugins loaded, the plugins act on the new annotations and their
+  changes go out in the same write. An update of only `pod_annotations` is
+  accepted too; deckwatch used to refuse it ("At least one field must be
+  provided"). `pod_annotations` and `update_deployment_annotations` set the
+  pod template's annotations, which plugins don't read;
+  `update_deployment_annotations` merges the keys it's given. (#441)
 - **Agent Skills over MCP.** 2026-07-28 clients now get step-by-step
   skills through the MCP Skills extension (`io.modelcontextprotocol/skills`):
   `deploy-app` (an application, its Deployment, a Service or Ingress, GitOps
@@ -540,6 +551,9 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 - Rust 1.99 → 1.100, for the release image's `rust:1.100-bookworm` build
   stages and the toolchain pinned in `rust-toolchain.toml`. (#406)
+- mcp-k8s v0.8.0 → v0.8.1: `update_deployment`'s `annotations` (see Added),
+  and annotation descriptions that say which object they change. kube and
+  k8s-openapi are unchanged. (#441)
 - mcp-k8s v0.7.0 → v0.8.0: protocol revision 2026-07-28 and its helpers, and
   `get_pod_logs` `previous` (see Added); its Prometheus metrics are gone (see
   Upgrade notes). deckwatch now uses the library's JSON-RPC types, whose

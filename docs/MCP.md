@@ -197,25 +197,30 @@ under `resources[].id`. The available sidecar plugins are listed in
 ### Opting a deployment in to a plugin
 
 ```
-> create the payments deployment in staging with the vault plugin turned on
+> turn on the vault plugin for the payments deployment in staging
 ```
 
 Plugins that act on a single deployment check its own annotations
 (`metadata.annotations`) for an opt-in key, which the plugin's README names.
 Claude Code will:
 1. Call `list_plugins` to check that the plugin is loaded
-2. Call `create_deployment` with the opt-in key in `annotations`, not
-   `pod_annotations`. The plugin runs in that create, and the result ends with
-   its events.
+2. Call `update_deployment` with the opt-in key in `annotations`, not
+   `pod_annotations` (for a new Deployment, `create_deployment` with it in
+   `annotations`). The plugin runs in that same write, and the result ends
+   with its events.
 
-`pod_annotations` and `update_deployment_annotations` (which merges the keys
-it's given into them) set the pod template's annotations, which plugins don't
-read. `update_deployment` can't set a Deployment's annotations yet: an
-existing Deployment is opted in with the REST API's update, `annotations` in
-`PUT /api/namespaces/{ns}/deployments/{name}` (see
-[Opt-in annotations](PLUGINS.md#opt-in-annotations)). `create_deployment`
-refuses the annotations deckwatch keeps its own bookkeeping in, as the REST
-API does.
+`update_deployment`'s `annotations` are merged into the Deployment's: keys
+given are added or replaced, other keys are kept, and a `null` value removes
+a key. They don't change the pod template, so an update of only `annotations`
+rolls out new pods only if a plugin changes them. `pod_annotations` and
+`update_deployment_annotations` (which merges the keys it's given into them)
+set the pod template's annotations, which plugins don't read. See
+[Opt-in annotations](PLUGINS.md#opt-in-annotations).
+
+`create_deployment` and `update_deployment` refuse changes to the annotations
+deckwatch keeps its own bookkeeping in, as the REST API does.
+`update_deployment` reads the Deployment first when the call names one of
+them, so one sent back with the value it has is accepted.
 
 ### Setting up GitOps for a deployment
 
@@ -280,7 +285,7 @@ claude mcp remove deckwatch-local
 ## Guardrails
 
 The Kubernetes tools come from the embedded
-[mcp-k8s](https://github.com/alexconrey/mcp-k8s) library (v0.7.0), which
+[mcp-k8s](https://github.com/alexconrey/mcp-k8s) library (v0.8.1), which
 checks what agents create, keeps Secret values back, and refuses privileged
 certificate approvals. Deckwatch turns these guardrails on, but keeps
 `apply_manifest` available. An admin changes them in **Settings → MCP Tuning
@@ -363,8 +368,8 @@ applied.
   particular, ingress annotations from agents or templates aren't checked for
   snippets.
 - **`exec_pod`.** Deckwatch serves its own non-interactive `exec_pod`, so
-  mcp-k8s 0.7's exec limits (a 60 s timeout, a 1 MiB cap per output stream,
-  and refusing pods with node-level access) don't apply to it yet.
+  mcp-k8s's exec limits (since 0.7: a 60 s timeout, a 1 MiB cap per output
+  stream, and refusing pods with node-level access) don't apply to it yet.
 - **`update_deployment` with only `service_account`.** Deckwatch's
   `update_deployment` hands every other field to mcp-k8s, which checks the
   result; a `service_account`-only update sets `serviceAccountName` itself
