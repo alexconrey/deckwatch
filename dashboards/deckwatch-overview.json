@@ -219,7 +219,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(deckwatch_deployments_managed_total{namespace=~\"$namespace\"})",
+          "expr": "sum(max by (namespace, status) (deckwatch_deployments_managed_total{namespace=~\"$namespace\"}))",
           "legendFormat": "Total",
           "refId": "A",
           "instant": true
@@ -280,7 +280,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(deckwatch_deployments_managed_total{status=\"available\", namespace=~\"$namespace\"})",
+          "expr": "sum(max by (namespace, status) (deckwatch_deployments_managed_total{status=\"available\", namespace=~\"$namespace\"}))",
           "legendFormat": "Available",
           "refId": "A",
           "instant": true
@@ -349,7 +349,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(deckwatch_deployments_managed_total{status=~\"degraded|failed\", namespace=~\"$namespace\"}) or vector(0)",
+          "expr": "sum(max by (namespace, status) (deckwatch_deployments_managed_total{status=~\"degraded|failed\", namespace=~\"$namespace\"})) or vector(0)",
           "legendFormat": "Degraded/Failed",
           "refId": "A",
           "instant": true
@@ -410,7 +410,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "deckwatch_gitops_watchers_total",
+          "expr": "max(deckwatch_gitops_watchers_total)",
           "legendFormat": "Watchers",
           "refId": "A",
           "instant": true
@@ -471,12 +471,13 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "deckwatch_active_sse_connections",
+          "expr": "sum(deckwatch_active_sse_connections)",
           "legendFormat": "SSE Connections",
           "refId": "A",
           "instant": true
         }
-      ]
+      ],
+      "description": "Open log streams across all deckwatch replicas."
     },
     {
       "id": 7,
@@ -679,7 +680,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (status) (deckwatch_deployments_managed_total{namespace=~\"$namespace\"})",
+          "expr": "sum by (status) (max by (namespace, status) (deckwatch_deployments_managed_total{namespace=~\"$namespace\"}))",
           "legendFormat": "{{status}}",
           "refId": "A",
           "instant": true
@@ -766,7 +767,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (namespace, status) (deckwatch_deployments_managed_total{namespace=~\"$namespace\"})",
+          "expr": "max by (namespace, status) (deckwatch_deployments_managed_total{namespace=~\"$namespace\"})",
           "legendFormat": "{{namespace}} / {{status}}",
           "refId": "A",
           "instant": true
@@ -861,7 +862,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (namespace) (deckwatch_ingresses_managed_total{namespace=~\"$namespace\"})",
+          "expr": "max by (namespace) (deckwatch_ingresses_managed_total{namespace=~\"$namespace\"})",
           "legendFormat": "{{namespace}}",
           "refId": "A",
           "instant": true
