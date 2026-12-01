@@ -455,3 +455,144 @@ async fn a_service_account_that_cant_be_created_is_a_plugin_event() {
         .any(|r| r.method == "POST" && r.body["metadata"]["name"] == "web-db-bootstrap"));
     assert_eq!(row_count(&state).await, 1, "resource recorded");
 }
+
+// ── The namespace's default ServiceAccount ───────────────────────────────────
+
+/// Every pod that doesn't name a ServiceAccount runs as `default`, so a plugin
+/// can't put its IAM role there: the request is refused and reported, and the
+/// plugin's own account is still created.
+#[tokio::test]
+async fn a_plugin_cant_give_the_default_service_account_a_role() {
+    // `default` always exists: without the refusal, deckwatch would patch the
+    // plugin's role onto it.
+    let fake = serviceaccount_cluster(&["default"], &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(
+        dir.path(),
+        vec![aws(
+            Behavior::output(
+                r#"{"state":{"A":"1"},"wants_service_accounts":[
+                    {"name":"default","irsa_role_arn":"arn:aws:iam::123456789012:role/shop-web"},
+                    {"name":"web-aws-sa","irsa_role_arn":"arn:aws:iam::123456789012:role/shop-web"}]}"#,
+            ),
+            Behavior::output("{}"),
+        )],
+        Some(fake.client()),
+    )
+    .await;
+    crate::db::ensure_application(&state.db, "shop", "web")
+        .await
+        .unwrap();
+
+    let (status, Json(resource)) = provision(State(state.clone()), path(), None).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        resource.plugin_events.len(),
+        1,
+        "{:?}",
+        resource.plugin_events
+    );
+    let report = &resource.plugin_events[0];
+    assert_eq!(report.plugin, "aws");
+    assert_eq!(report.export, "provision");
+    assert_eq!(report.event.severity, EventSeverity::Error);
+    assert_eq!(report.event.code, codes::POLICY_REJECTED);
+    let object = report.event.object.as_ref().expect("names the account");
+    assert_eq!(
+        (object.kind.as_str(), object.name.as_str()),
+        ("ServiceAccount", "default")
+    );
+
+    let requests = fake.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.path.ends_with("/serviceaccounts/default")
+                || r.body["metadata"]["name"] == "default"),
+        "nothing is sent for the default account: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.method == "POST" && r.body["metadata"]["name"] == "web-aws-sa"),
+        "the plugin's own account is still created: {requests:?}"
+    );
+    assert_eq!(row_count(&state).await, 1, "resource recorded");
+}
+
+/// A raw `default` ServiceAccount in `kubernetes_resources` is refused too, in
+/// any namespace, before anything reaches the cluster.
+#[tokio::test]
+async fn a_raw_default_service_account_is_refused_in_any_namespace() {
+    let fake = serviceaccount_cluster(&["default"], &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(
+        dir.path(),
+        vec![aws(
+            Behavior::output(
+                r#"{"state":{"A":"1"},"kubernetes_resources":[
+                    {"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"default",
+                      "namespace":"shop",
+                      "annotations":{"eks.amazonaws.com/role-arn":"arn:aws:iam::123456789012:role/shop-web"}}},
+                    {"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"default",
+                      "namespace":"kube-system",
+                      "annotations":{"eks.amazonaws.com/role-arn":"arn:aws:iam::123456789012:role/shop-web"}}}]}"#,
+            ),
+            Behavior::output("{}"),
+        )],
+        Some(fake.client()),
+    )
+    .await;
+    crate::db::ensure_application(&state.db, "shop", "web")
+        .await
+        .unwrap();
+
+    let (status, Json(resource)) = provision(State(state.clone()), path(), None).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        resource.plugin_events.len(),
+        2,
+        "{:?}",
+        resource.plugin_events
+    );
+    for (report, namespace) in resource.plugin_events.iter().zip(["shop", "kube-system"]) {
+        assert_eq!(report.plugin, "aws");
+        assert_eq!(report.event.severity, EventSeverity::Error);
+        assert_eq!(report.event.code, codes::POLICY_REJECTED);
+        assert!(
+            report
+                .event
+                .message
+                .contains(&format!("in namespace {namespace}")),
+            "{}",
+            report.event.message
+        );
+        let object = report.event.object.as_ref().expect("names the account");
+        assert_eq!(
+            (object.kind.as_str(), object.name.as_str()),
+            ("ServiceAccount", "default")
+        );
+    }
+    let requests = fake.requests();
+    assert!(
+        !requests.iter().any(|r| r.path.contains("serviceaccounts")),
+        "nothing is sent for either account: {requests:?}"
+    );
+    assert_eq!(row_count(&state).await, 1, "resource recorded");
+}
+
+/// deckwatch's ServiceAccount helper refuses `default` itself, so no caller can
+/// put a plugin's role on it.
+#[tokio::test]
+async fn ensure_service_account_refuses_the_default_service_account() {
+    let fake = serviceaccount_cluster(&["default"], &[]);
+    let result = crate::handlers::serviceaccounts::ensure_service_account(
+        &fake.client(),
+        "shop",
+        "default",
+        "arn:aws:iam::123456789012:role/shop-web",
+    )
+    .await;
+    assert!(result.is_err(), "{result:?}");
+    assert!(fake.requests().is_empty(), "{:?}", fake.requests());
+}

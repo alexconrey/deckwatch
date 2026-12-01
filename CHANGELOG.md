@@ -157,6 +157,14 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Security
 
+- **Plugins can't put an IAM role on a namespace's `default` ServiceAccount.**
+  Every pod that doesn't name a ServiceAccount runs as `default`, and
+  deckwatch would set a plugin's IRSA role on it when the plugin asked for a
+  ServiceAccount named `default` (`wants_service_account` or
+  `wants_service_accounts`), or returned a raw `default` ServiceAccount in
+  `kubernetes_resources`. deckwatch now refuses both, the raw one in any
+  namespace, and reports a `plugin.policy_rejected` error event against the
+  plugin. Part of #308. (#438)
 - **MCP: `DECKWATCH_NAMESPACES` could be bypassed through mcp-k8s tools.**
   With an allowlist set, `delete_namespace` deleted any namespace (for
   example `kube-system`), `drain_node` evicted pods in every namespace on the
