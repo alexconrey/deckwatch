@@ -505,6 +505,17 @@ pub struct ResourceProvisionResult {
     pub init_containers: Vec<SidecarSpec>,
     #[serde(default)]
     pub kubernetes_resources: Vec<serde_json::Value>,
+    /// ServiceAccounts for deckwatch to create or patch, one per pod identity
+    /// the resource needs (e.g. the application's IRSA account and a
+    /// bootstrap Job's). Created before `kubernetes_resources` are applied, so
+    /// those can reference them; no pod is bound to them here. Preferred over
+    /// a raw ServiceAccount in `kubernetes_resources`: ServiceAccounts are
+    /// managed by deckwatch, not by plugins. Old plugins don't send it.
+    ///
+    /// Mirrors `deckwatch_plugin_sdk::ResourceProvisionResult::wants_service_accounts`
+    /// (SDK 0.11.0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wants_service_accounts: Vec<WantsServiceAccount>,
     #[serde(default)]
     pub errors: Vec<String>,
     /// Non-fatal warnings to surface in deckwatch logs at WARN level.
@@ -1454,7 +1465,33 @@ pub struct PluginK8sResource {
     scrubber: Arc<SecretScrubber>,
 }
 
+/// A ServiceAccount a plugin asked deckwatch to create or patch.
+#[derive(Debug, Clone)]
+pub struct PluginServiceAccount {
+    pub plugin: String,
+    /// The export whose output asked for it.
+    pub export: Export,
+    pub wanted: WantsServiceAccount,
+    pub trace_id: Option<String>,
+    scrubber: Arc<SecretScrubber>,
+}
+
 impl<T> CallOutcome<T> {
+    /// Tag ServiceAccount requests from this call's output with the plugin,
+    /// so a failure to create or patch one is reported against it.
+    pub fn service_accounts(&self, wanted: &[WantsServiceAccount]) -> Vec<PluginServiceAccount> {
+        wanted
+            .iter()
+            .map(|wanted| PluginServiceAccount {
+                plugin: self.plugin.clone(),
+                export: self.export,
+                wanted: wanted.clone(),
+                trace_id: self.trace_id.clone(),
+                scrubber: self.scrubber.clone(),
+            })
+            .collect()
+    }
+
     /// Tag `manifests` from this call's output with the plugin, so a failure
     /// to apply one is reported against it.
     pub fn k8s_resources(&self, manifests: &[serde_json::Value]) -> Vec<PluginK8sResource> {
@@ -1478,8 +1515,8 @@ pub struct PluginApplyReport {
     /// once the Deployment is committed.
     pub kubernetes_resources: Vec<PluginK8sResource>,
     /// Structured ServiceAccount requests for
-    /// [`apply_wanted_service_accounts`].
-    pub wanted_service_accounts: Vec<WantsServiceAccount>,
+    /// [`apply_plugin_service_accounts`].
+    pub wanted_service_accounts: Vec<PluginServiceAccount>,
     /// One outcome per plugin, in the order they ran.
     pub outcomes: Vec<CallOutcome<()>>,
 }
@@ -1550,7 +1587,9 @@ pub async fn apply_plugins(
                     dep_annotations,
                     &outcome.scrubber,
                 ));
-                report.wanted_service_accounts.push(wanted_sa);
+                report
+                    .wanted_service_accounts
+                    .extend(outcome.service_accounts(std::slice::from_ref(&wanted_sa)));
             }
             outcome.add_host_events(call.telemetry, refusals);
             // Record this plugin's outputs for subsequent plugins.
@@ -1564,24 +1603,91 @@ pub async fn apply_plugins(
     report
 }
 
-/// Create or patch ServiceAccounts declared via `WantsServiceAccount` plugin
-/// output. Called after the deployment is committed; errors are logged but do
-/// not fail the request. Uses deckwatch's SA handler which provides retry
-/// semantics and full UI/audit-log visibility.
-pub async fn apply_wanted_service_accounts(
-    wanted: &[WantsServiceAccount],
+/// Create or patch the ServiceAccounts plugins asked for (`WantsServiceAccount`
+/// from `apply()` or `provision()`) in `namespace`, through deckwatch's own
+/// ServiceAccount handler: plugins never create ServiceAccounts themselves.
+/// Failures never fail the request; each is returned as a
+/// `plugin.k8s_apply_failed` event against the plugin that asked, and logged.
+pub async fn apply_plugin_service_accounts(
+    accounts: &[PluginServiceAccount],
     namespace: &str,
     kube_client: &kube::Client,
-) {
-    for sa in wanted {
-        crate::handlers::serviceaccounts::ensure_service_account(
+    telemetry: &PluginTelemetry,
+) -> Vec<PluginEventReport> {
+    let mut failures = Vec::new();
+    for account in accounts {
+        let name = &account.wanted.name;
+        let Err(e) = crate::handlers::serviceaccounts::ensure_service_account(
             kube_client,
             namespace,
-            &sa.name,
-            &sa.irsa_role_arn,
+            name,
+            &account.wanted.irsa_role_arn,
         )
-        .await;
+        .await
+        else {
+            metrics::record_plugin_k8s_resource("ServiceAccount", "ok");
+            continue;
+        };
+        metrics::record_plugin_k8s_resource("ServiceAccount", "error");
+        metrics::record_plugin_error(&account.plugin, "k8s_apply_failed");
+        let mut event = host_event(
+            EventSeverity::Error,
+            codes::K8S_APPLY_FAILED,
+            format!("failed to create or patch ServiceAccount {name}: {e}"),
+            &account.scrubber,
+        );
+        event.object = Some(plugin_events::sanitize_object_ref(
+            &KubernetesObjectRef {
+                api_version: "v1".into(),
+                kind: "ServiceAccount".into(),
+                name: name.clone(),
+            },
+            &account.scrubber,
+        ));
+        telemetry.log_events(
+            &account.plugin,
+            account.export.as_str(),
+            std::slice::from_ref(&event),
+        );
+        failures.push(PluginEventReport {
+            plugin: account.plugin.clone(),
+            export: account.export.as_str().to_string(),
+            event,
+            trace_id: account.trace_id.clone(),
+        });
     }
+    failures
+}
+
+/// Create what a `provision()` result asks for in `namespace`: its
+/// ServiceAccounts first, because its Kubernetes objects (a bootstrap Job) may
+/// run as one, then the objects. Returns the failures, as
+/// [`apply_plugin_service_accounts`] and [`apply_kubernetes_resources`] do.
+pub async fn apply_provision_objects<T>(
+    outcome: &CallOutcome<T>,
+    result: &ResourceProvisionResult,
+    namespace: &str,
+    kube_client: &kube::Client,
+    telemetry: &PluginTelemetry,
+) -> Vec<PluginEventReport> {
+    let mut failures = apply_plugin_service_accounts(
+        &outcome.service_accounts(&result.wants_service_accounts),
+        namespace,
+        kube_client,
+        telemetry,
+    )
+    .await;
+    if !result.kubernetes_resources.is_empty() {
+        failures.extend(
+            apply_kubernetes_resources(
+                &outcome.k8s_resources(&result.kubernetes_resources),
+                kube_client,
+                telemetry,
+            )
+            .await,
+        );
+    }
+    failures
 }
 
 /// Apply a list of Kubernetes resources collected from plugins via server-side

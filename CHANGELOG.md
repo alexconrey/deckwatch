@@ -156,6 +156,14 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Added
 
+- **Plugins can ask deckwatch for ServiceAccounts from `provision()`.** A
+  plugin's provision result can list `wants_service_accounts` (plugin SDK
+  0.11.0), and deckwatch creates each one, or sets the IRSA annotation on an
+  existing one, in the application's namespace, before it applies the
+  plugin's other objects. Plugins no longer need to emit raw ServiceAccount
+  objects, so ServiceAccounts stay managed by deckwatch. This works on
+  provision, refresh and the background re-poll. (#PR)
+
 - **An Observability tab for each application, with OpenTelemetry
   injection.** The application page's new tab (also
   `GET`/`PUT /api/namespaces/{ns}/applications/{name}/observability`) shows
@@ -232,6 +240,11 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Changed
 
+- **Failing to create a plugin's ServiceAccount is now reported**, as a
+  `plugin.k8s_apply_failed` error event on the plugin's status (and in the
+  provision or refresh response), instead of only a log line. On Deployment
+  create and update, deckwatch now creates the ServiceAccounts plugins ask for
+  before it applies their other objects. (#PR)
 - **The bundled dashboards read MCP tool calls from the OTLP histogram.**
   `deckwatch-mcp.json` and the AI / MCP row of `deckwatch-overview.json` use
   `mcp_server_operation_duration_seconds_{count,bucket}` with the
