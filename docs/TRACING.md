@@ -292,8 +292,12 @@ exactly as before.
 - **Traces-only backends.** When logs are not exported, log lines inside a span are attached to it
   as span events instead, so a backend that accepts only traces still shows them. Error lines also
   mark their span as failed.
-- **Resource:** `service.name=deckwatch` (`OTEL_SERVICE_NAME` overrides it) and `service.version`
-  (the deckwatch version). The chart adds `k8s.namespace.name` and `k8s.pod.name`.
+- **Resource:** `service.name=deckwatch` (`OTEL_SERVICE_NAME` overrides it), `service.version`
+  (the deckwatch version) and `service.instance.id`: the pod name from `POD_NAME`, which the chart
+  sets, else `HOSTNAME`, else a random UUID chosen at startup. Replicas exporting to the same
+  backend need different instance ids, or their series overwrite each other. Any of these set in
+  `OTEL_RESOURCE_ATTRIBUTES` (Helm `telemetry.otlp.resourceAttributes`) wins. The chart adds
+  `k8s.namespace.name` and `k8s.pod.name`.
 - **Telemetry carries no sensitive values.** Keep it that way: never put tool arguments, Secret
   data, environment values or manifest bodies in log or span fields.
 
