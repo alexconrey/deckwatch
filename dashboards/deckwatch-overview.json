@@ -120,6 +120,34 @@
         "skipUrlSync": false,
         "sort": 1,
         "type": "query"
+      },
+      {
+        "current": {
+          "selected": false,
+          "text": "deckwatch",
+          "value": "deckwatch"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(mcp_server_operation_duration_seconds_count, job)",
+        "description": "deckwatch's job in Prometheus: <service.namespace>/<service.name> of its OTLP metrics, or just <service.name> (deckwatch by default). Keeps a standalone mcp-k8s writing to the same Prometheus out of these panels.",
+        "hide": 0,
+        "includeAll": false,
+        "label": "Job (OTLP)",
+        "multi": false,
+        "name": "job",
+        "options": [],
+        "query": {
+          "query": "label_values(mcp_server_operation_duration_seconds_count, job)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
       }
     ]
   },
@@ -2707,7 +2735,7 @@
       "id": 81,
       "type": "stat",
       "title": "MCP Tool Calls/s",
-      "description": "Tool calls from AI agents via the MCP endpoint (k8s tools only \u2014 from mcp-k8s library).",
+      "description": "Tool calls from MCP clients, to deckwatch's own tools and the mcp-k8s tools alike (OTLP metric mcp.server.operation.duration).",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -2758,9 +2786,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(deckwatch_mcp_requests_total{method=\"tools/call\"}[$__rate_interval]))",
+          "expr": "sum(rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\"}[$__rate_interval]))",
           "legendFormat": "tool calls/s",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
@@ -2826,17 +2855,19 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(sum(rate(deckwatch_mcp_tool_calls_total{status=\"error\"}[$__rate_interval])) or vector(0)) + (sum(rate(mcp_k8s_tool_calls_total{status=\"error\"}[$__rate_interval])) or vector(0))",
+          "expr": "sum(rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\", error_type!=\"\", mcp_k8s_decision!=\"denied\"}[$__rate_interval])) or vector(0)",
           "legendFormat": "errors/s",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         }
-      ]
+      ],
+      "description": "Tool calls that ran and failed. Denials are counted separately."
     },
     {
       "id": 83,
       "type": "stat",
       "title": "MCP Tool Denials/s",
-      "description": "Calls blocked by ActionPermissions \u2014 non-zero means an AI client attempted an operation outside its allowed scope.",
+      "description": "Tool calls a guardrail refused (mcp_k8s.decision denied): non-zero means an AI client attempted an operation outside its allowed scope.",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -2891,9 +2922,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(mcp_k8s_tool_calls_total{status=\"denied\"}[$__rate_interval])) or vector(0)",
+          "expr": "sum(rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\", mcp_k8s_decision=\"denied\"}[$__rate_interval])) or vector(0)",
           "legendFormat": "denied/s",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
@@ -2901,7 +2933,7 @@
       "id": 84,
       "type": "timeseries",
       "title": "MCP vs Internal K8s API Load",
-      "description": "Compares k8s API calls from AI agents (mcp_k8s library tools) against deckwatch's own background operations (watcher, gitops, etc.). Useful for understanding what fraction of k8s API pressure is agent-driven.",
+      "description": "MCP tool calls from AI agents (OTLP) against the Kubernetes API calls deckwatch makes itself (watcher, GitOps, UI): roughly how much of the API load agents drive. A tool call can make several API requests.",
       "gridPos": {
         "h": 8,
         "w": 24,
@@ -2984,9 +3016,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(sum(rate(deckwatch_mcp_tool_calls_total[$__rate_interval])) or vector(0)) + (sum(rate(mcp_k8s_tool_calls_total[$__rate_interval])) or vector(0))",
+          "expr": "sum(rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\"}[$__rate_interval]))",
           "legendFormat": "MCP tool calls",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         },
         {
           "datasource": {

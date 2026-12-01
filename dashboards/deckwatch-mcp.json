@@ -51,7 +51,7 @@
   "annotations": {
     "list": []
   },
-  "description": "Deckwatch MCP (Model Context Protocol) server \u2014 per-method request rates, per-tool invocation counts, latency, and error rates. Distinguishes deckwatch-native tools from mcp-k8s upstream tools.",
+  "description": "Deckwatch MCP server \u2014 request and tool call rates, latency, errors and denials, from the OpenTelemetry metric mcp.server.operation.duration that deckwatch exports over OTLP (mcp_server_operation_duration_seconds_* in Prometheus). One series covers deckwatch's own tools and the mcp-k8s tools it serves alike. Pick deckwatch's job in the Job variable.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -97,6 +97,34 @@
         "refresh": 1,
         "skipUrlSync": false,
         "type": "datasource"
+      },
+      {
+        "current": {
+          "selected": false,
+          "text": "deckwatch",
+          "value": "deckwatch"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(mcp_server_operation_duration_seconds_count, job)",
+        "description": "deckwatch's job in Prometheus: <service.namespace>/<service.name> of its OTLP metrics, or just <service.name> (deckwatch by default). Keeps a standalone mcp-k8s writing to the same Prometheus out of these panels.",
+        "hide": 0,
+        "includeAll": false,
+        "label": "Job (OTLP)",
+        "multi": false,
+        "name": "job",
+        "options": [],
+        "query": {
+          "query": "label_values(mcp_server_operation_duration_seconds_count, job)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
       }
     ]
   },
@@ -168,9 +196,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(deckwatch_mcp_requests_total[$__rate_interval]))",
+          "expr": "sum(rate(mcp_server_operation_duration_seconds_count{job=~\"$job\"}[$__rate_interval]))",
           "legendFormat": "req/s",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
@@ -236,11 +265,13 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(deckwatch_mcp_requests_total{status=\"error\"}[$__rate_interval])) or vector(0)",
+          "expr": "sum(rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", error_type!=\"\"}[$__rate_interval])) or vector(0)",
           "legendFormat": "errors/s",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         }
-      ]
+      ],
+      "description": "Requests that ended with an error.type: tool calls that failed or were denied, unknown tools, and JSON-RPC errors."
     },
     {
       "id": 4,
@@ -304,9 +335,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(deckwatch_mcp_request_duration_seconds_bucket[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(mcp_server_operation_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
           "legendFormat": "p99",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
@@ -364,9 +396,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(sum(rate(deckwatch_mcp_tool_calls_total[$__rate_interval])) or vector(0)) + (sum(rate(mcp_k8s_tool_calls_total[$__rate_interval])) or vector(0))",
+          "expr": "sum(rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\"}[$__rate_interval]))",
           "legendFormat": "tools/s",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
@@ -432,11 +465,13 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(sum(rate(deckwatch_mcp_tool_calls_total{status=\"error\"}[$__rate_interval])) or vector(0)) + (sum(rate(mcp_k8s_tool_calls_total{status=~\"error|denied\"}[$__rate_interval])) or vector(0))",
+          "expr": "sum(rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\", error_type!=\"\"}[$__rate_interval])) or vector(0)",
           "legendFormat": "errors+denied/s",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         }
-      ]
+      ],
+      "description": "Tool calls that failed or that a guardrail denied (any error.type)."
     },
     {
       "id": 7,
@@ -500,9 +535,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.99, sum by (le) (  rate(deckwatch_mcp_tool_call_duration_seconds_bucket[$__rate_interval])  or rate(mcp_k8s_tool_call_duration_seconds_bucket[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(mcp_server_operation_duration_seconds_bucket{job=~\"$job\", mcp_method_name=\"tools/call\"}[$__rate_interval])))",
           "legendFormat": "p99",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
@@ -522,7 +558,7 @@
     {
       "id": 11,
       "type": "timeseries",
-      "title": "MCP Request Rate by Method & Status",
+      "title": "MCP Request Rate by Method & Error Type",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -621,11 +657,13 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (method, status) (rate(deckwatch_mcp_requests_total[$__rate_interval]))",
-          "legendFormat": "{{method}} / {{status}}",
-          "refId": "A"
+          "expr": "sum by (mcp_method_name, error_type) (rate(mcp_server_operation_duration_seconds_count{job=~\"$job\"}[$__rate_interval]))",
+          "legendFormat": "{{mcp_method_name}} {{error_type}}",
+          "refId": "A",
+          "interval": "1m"
         }
-      ]
+      ],
+      "description": "Requests by mcp.method.name. Series without an error type succeeded."
     },
     {
       "id": 12,
@@ -713,27 +751,30 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.50, sum by (le, method) (rate(deckwatch_mcp_request_duration_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "p50 {{method}}",
-          "refId": "A"
+          "expr": "histogram_quantile(0.50, sum by (le, mcp_method_name) (rate(mcp_server_operation_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{mcp_method_name}}",
+          "refId": "A",
+          "interval": "1m"
         },
         {
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, method) (rate(deckwatch_mcp_request_duration_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "p95 {{method}}",
-          "refId": "B"
+          "expr": "histogram_quantile(0.95, sum by (le, mcp_method_name) (rate(mcp_server_operation_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "legendFormat": "p95 {{mcp_method_name}}",
+          "refId": "B",
+          "interval": "1m"
         },
         {
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.99, sum by (le, method) (rate(deckwatch_mcp_request_duration_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "p99 {{method}}",
-          "refId": "C"
+          "expr": "histogram_quantile(0.99, sum by (le, mcp_method_name) (rate(mcp_server_operation_duration_seconds_bucket{job=~\"$job\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{mcp_method_name}}",
+          "refId": "C",
+          "interval": "1m"
         }
       ]
     },
@@ -753,7 +794,7 @@
     {
       "id": 21,
       "type": "timeseries",
-      "title": "Tool Calls by Source (deckwatch vs k8s)",
+      "title": "Tool Calls by Action",
       "gridPos": {
         "h": 8,
         "w": 8,
@@ -764,7 +805,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "deckwatch = native tools (create_application, set_gitops, etc.). k8s = mcp-k8s upstream tools (160+ generic Kubernetes resource operations).",
+      "description": "Tool calls by mcp_k8s.action: read, write, delete or exec. Covers deckwatch's own tools and the mcp-k8s tools alike.",
       "options": {
         "legend": {
           "calcs": [
@@ -833,7 +874,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "deckwatch"
+              "options": "read"
             },
             "properties": [
               {
@@ -848,13 +889,43 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "k8s"
+              "options": "write"
             },
             "properties": [
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "green",
+                  "fixedColor": "orange",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "delete"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "red",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "exec"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "purple",
                   "mode": "fixed"
                 }
               }
@@ -868,25 +939,17 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(deckwatch_mcp_tool_calls_total[$__rate_interval]))",
-          "legendFormat": "deckwatch",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(mcp_k8s_tool_calls_total[$__rate_interval]))",
-          "legendFormat": "k8s",
-          "refId": "B"
+          "expr": "sum by (mcp_k8s_action) (rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\"}[$__rate_interval]))",
+          "legendFormat": "{{mcp_k8s_action}}",
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
     {
       "id": 22,
       "type": "piechart",
-      "title": "Tool Source Distribution",
+      "title": "Tool Action Distribution",
       "gridPos": {
         "h": 8,
         "w": 4,
@@ -925,13 +988,14 @@
               "viz": false
             }
           },
-          "mappings": []
+          "mappings": [],
+          "decimals": 0
         },
         "overrides": [
           {
             "matcher": {
               "id": "byName",
-              "options": "deckwatch"
+              "options": "read"
             },
             "properties": [
               {
@@ -946,13 +1010,43 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "k8s"
+              "options": "write"
             },
             "properties": [
               {
                 "id": "color",
                 "value": {
-                  "fixedColor": "green",
+                  "fixedColor": "orange",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "delete"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "red",
+                  "mode": "fixed"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "exec"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "fixedColor": "purple",
                   "mode": "fixed"
                 }
               }
@@ -966,27 +1060,19 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(deckwatch_mcp_tool_calls_total[$__rate_interval]))",
-          "legendFormat": "deckwatch",
+          "expr": "sum by (mcp_k8s_action) (increase(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\"}[$__range]))",
+          "legendFormat": "{{mcp_k8s_action}}",
           "refId": "A",
-          "instant": true
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(mcp_k8s_tool_calls_total[$__rate_interval]))",
-          "legendFormat": "k8s",
-          "refId": "B",
-          "instant": true
+          "instant": true,
+          "interval": "1m"
         }
-      ]
+      ],
+      "description": "Tool calls in the time range, by mcp_k8s.action."
     },
     {
       "id": 23,
       "type": "table",
-      "title": "Top Tools by Call Rate",
+      "title": "Top Tools",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1011,7 +1097,7 @@
         "sortBy": [
           {
             "desc": true,
-            "displayName": "Rate (calls/s)"
+            "displayName": "Calls"
           }
         ]
       },
@@ -1047,11 +1133,15 @@
             "properties": [
               {
                 "id": "displayName",
-                "value": "Rate (calls/s)"
+                "value": "Calls"
               },
               {
                 "id": "unit",
-                "value": "reqps"
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
               },
               {
                 "id": "custom.cellOptions",
@@ -1068,14 +1158,6 @@
                     {
                       "color": "green",
                       "value": null
-                    },
-                    {
-                      "color": "orange",
-                      "value": 0.5
-                    },
-                    {
-                      "color": "red",
-                      "value": 2
                     }
                   ]
                 }
@@ -1085,9 +1167,13 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "tool"
+              "options": "gen_ai_tool_name"
             },
             "properties": [
+              {
+                "id": "displayName",
+                "value": "Tool"
+              },
               {
                 "id": "custom.width",
                 "value": 280
@@ -1097,9 +1183,13 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "source"
+              "options": "mcp_k8s_action"
             },
             "properties": [
+              {
+                "id": "displayName",
+                "value": "Action"
+              },
               {
                 "id": "custom.width",
                 "value": 100
@@ -1114,11 +1204,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(25, sum by (tool, source) (  label_replace(rate(deckwatch_mcp_tool_calls_total[$__rate_interval]), \"source\", \"deckwatch\", \"\", \"\")  or  label_replace(rate(mcp_k8s_tool_calls_total[$__rate_interval]), \"source\", \"k8s\", \"\", \"\")))",
+          "expr": "topk(25, sum by (gen_ai_tool_name, mcp_k8s_action) (increase(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\"}[$__range])))",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
-          "format": "table"
+          "format": "table",
+          "interval": "1m"
         }
       ],
       "transformations": [
@@ -1132,7 +1223,8 @@
             "renameByName": {}
           }
         }
-      ]
+      ],
+      "description": "The most called tools in the time range."
     },
     {
       "id": 30,
@@ -1150,7 +1242,7 @@
     {
       "id": 31,
       "type": "timeseries",
-      "title": "Deckwatch Tool Call Rate (top 10)",
+      "title": "Read Tool Call Rate (top 10)",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1233,17 +1325,19 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, sum by (tool) (rate(deckwatch_mcp_tool_calls_total[$__rate_interval])))",
-          "legendFormat": "{{tool}}",
-          "refId": "A"
+          "expr": "topk(10, sum by (gen_ai_tool_name) (rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\", mcp_k8s_action=\"read\"}[$__rate_interval])))",
+          "legendFormat": "{{gen_ai_tool_name}}",
+          "refId": "A",
+          "interval": "1m"
         }
-      ]
+      ],
+      "description": "Tools that only read (mcp_k8s.action read)."
     },
     {
       "id": 32,
       "type": "timeseries",
-      "title": "K8s Tool Call Rate (top 10)",
-      "description": "From the mcp-k8s library \u2014 pure k8s tool calls, not including deckwatch-native tools.",
+      "title": "Write, Delete and Exec Tool Call Rate (top 10)",
+      "description": "Tools that change the cluster or deckwatch, or run code (mcp_k8s.action write, delete or exec). The MCP activity page's audit log has every one of these calls.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1326,16 +1420,17 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, sum by (tool) (rate(mcp_k8s_tool_calls_total[$__rate_interval])))",
-          "legendFormat": "{{tool}}",
-          "refId": "A"
+          "expr": "topk(10, sum by (gen_ai_tool_name) (rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\", mcp_k8s_action=~\"write|delete|exec\"}[$__rate_interval])))",
+          "legendFormat": "{{gen_ai_tool_name}}",
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
     {
       "id": 33,
       "type": "timeseries",
-      "title": "Tool p95 Latency \u2014 Deckwatch Tools",
+      "title": "Tool p95 Latency \u2014 Reads",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1418,17 +1513,19 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, tool) (rate(deckwatch_mcp_tool_call_duration_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "{{tool}}",
-          "refId": "A"
+          "expr": "histogram_quantile(0.95, sum by (le, gen_ai_tool_name) (rate(mcp_server_operation_duration_seconds_bucket{job=~\"$job\", mcp_method_name=\"tools/call\", mcp_k8s_action=\"read\"}[$__rate_interval])))",
+          "legendFormat": "{{gen_ai_tool_name}}",
+          "refId": "A",
+          "interval": "1m"
         }
-      ]
+      ],
+      "description": "The whole MCP request, as deckwatch serves it."
     },
     {
       "id": 34,
       "type": "timeseries",
-      "title": "Tool p95 Latency \u2014 K8s Tools",
-      "description": "Pure handler duration from the mcp-k8s library \u2014 excludes deckwatch dispatch overhead.",
+      "title": "Tool p95 Latency \u2014 Writes, Deletes and Execs",
+      "description": "The whole MCP request, as deckwatch serves it.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1511,9 +1608,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le, tool) (rate(mcp_k8s_tool_call_duration_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "p95 {{tool}}",
-          "refId": "A"
+          "expr": "histogram_quantile(0.95, sum by (le, gen_ai_tool_name) (rate(mcp_server_operation_duration_seconds_bucket{job=~\"$job\", mcp_method_name=\"tools/call\", mcp_k8s_action=~\"write|delete|exec\"}[$__rate_interval])))",
+          "legendFormat": "{{gen_ai_tool_name}}",
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
@@ -1534,7 +1632,7 @@
       "id": 46,
       "type": "stat",
       "title": "Denied Tool Calls",
-      "description": "Calls blocked by ActionPermissions before reaching the Kubernetes API. Non-zero values indicate an MCP client requesting operations outside its allowed scope.",
+      "description": "Tool calls a guardrail refused before they ran (mcp_k8s.decision denied): deckwatch's namespace allowlist or mcp-k8s's permission settings. Non-zero values mean an MCP client asked for something outside its allowed scope; the MCP activity page lists each refused call.",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -1593,9 +1691,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(mcp_k8s_tool_calls_total{status=\"denied\"}[$__rate_interval])) or vector(0)",
+          "expr": "sum(rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\", mcp_k8s_decision=\"denied\"}[$__rate_interval])) or vector(0)",
           "legendFormat": "denied/s",
-          "refId": "A"
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
@@ -1685,9 +1784,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (tool) (rate(mcp_k8s_tool_calls_total{status=\"denied\"}[$__rate_interval]))",
-          "legendFormat": "{{tool}}",
-          "refId": "A"
+          "expr": "sum by (gen_ai_tool_name) (rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\", mcp_k8s_decision=\"denied\"}[$__rate_interval]))",
+          "legendFormat": "{{gen_ai_tool_name}}",
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
@@ -1719,7 +1819,7 @@
         "sortBy": [
           {
             "desc": true,
-            "displayName": "Rate"
+            "displayName": "Denied"
           }
         ]
       },
@@ -1763,11 +1863,15 @@
             "properties": [
               {
                 "id": "displayName",
-                "value": "Rate"
+                "value": "Denied"
               },
               {
                 "id": "unit",
-                "value": "reqps"
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
               },
               {
                 "id": "custom.cellOptions",
@@ -1775,15 +1879,39 @@
                   "mode": "gradient",
                   "type": "color-background"
                 }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "orange",
+                      "value": 1
+                    },
+                    {
+                      "color": "red",
+                      "value": 10
+                    }
+                  ]
+                }
               }
             ]
           },
           {
             "matcher": {
               "id": "byName",
-              "options": "tool"
+              "options": "gen_ai_tool_name"
             },
             "properties": [
+              {
+                "id": "displayName",
+                "value": "Tool"
+              },
               {
                 "id": "custom.width",
                 "value": 200
@@ -1798,11 +1926,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, sum by (tool) (rate(mcp_k8s_tool_calls_total{status=\"denied\"}[$__rate_interval])))",
+          "expr": "topk(10, sum by (gen_ai_tool_name) (increase(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\", mcp_k8s_decision=\"denied\"}[$__range])))",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
-          "format": "table"
+          "format": "table",
+          "interval": "1m"
         }
       ],
       "transformations": [
@@ -1816,7 +1945,8 @@
             "renameByName": {}
           }
         }
-      ]
+      ],
+      "description": "The most denied tools in the time range."
     },
     {
       "id": 40,
@@ -1835,7 +1965,7 @@
       "id": 41,
       "type": "timeseries",
       "title": "Tool Error Rate by Tool",
-      "description": "Errors from deckwatch-native tools (source label) plus k8s library errors. Does not include denials \u2014 see Permission Denials row.",
+      "description": "Tool calls that ran and failed, by tool and error.type (tool_error, cancelled, unknown_tool). Denials are in the Permission Denials row.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1918,18 +2048,10 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (tool) (rate(deckwatch_mcp_tool_calls_total{status=\"error\"}[$__rate_interval]))",
-          "legendFormat": "deckwatch: {{tool}}",
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum by (tool) (rate(mcp_k8s_tool_calls_total{status=~\"error|denied\"}[$__rate_interval]))",
-          "legendFormat": "k8s: {{tool}}",
-          "refId": "B"
+          "expr": "sum by (gen_ai_tool_name, error_type) (rate(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\", error_type!=\"\", mcp_k8s_decision!=\"denied\"}[$__rate_interval]))",
+          "legendFormat": "{{gen_ai_tool_name}}: {{error_type}}",
+          "refId": "A",
+          "interval": "1m"
         }
       ]
     },
@@ -1937,7 +2059,7 @@
       "id": 42,
       "type": "table",
       "title": "Tool Error Summary",
-      "description": "Tools with the highest error rates. Combines deckwatch-native and k8s library errors.",
+      "description": "The tools whose calls failed most in the time range, by error.type. Denials are in Top Denied Tools.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1962,7 +2084,7 @@
         "sortBy": [
           {
             "desc": true,
-            "displayName": "Error Rate"
+            "displayName": "Errors"
           }
         ]
       },
@@ -1998,11 +2120,15 @@
             "properties": [
               {
                 "id": "displayName",
-                "value": "Error Rate"
+                "value": "Errors"
               },
               {
                 "id": "unit",
-                "value": "reqps"
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
               },
               {
                 "id": "custom.cellOptions",
@@ -2022,11 +2148,11 @@
                     },
                     {
                       "color": "orange",
-                      "value": 0.01
+                      "value": 1
                     },
                     {
                       "color": "red",
-                      "value": 0.1
+                      "value": 10
                     }
                   ]
                 }
@@ -2036,9 +2162,13 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "tool"
+              "options": "gen_ai_tool_name"
             },
             "properties": [
+              {
+                "id": "displayName",
+                "value": "Tool"
+              },
               {
                 "id": "custom.width",
                 "value": 280
@@ -2053,11 +2183,12 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(20, sum by (tool) (  label_replace(rate(deckwatch_mcp_tool_calls_total{status=\"error\"}[$__rate_interval]), \"source\", \"deckwatch\", \"\", \"\")  or  label_replace(rate(mcp_k8s_tool_calls_total{status=~\"error|denied\"}[$__rate_interval]), \"source\", \"k8s\", \"\", \"\")))",
+          "expr": "topk(20, sum by (gen_ai_tool_name, error_type) (increase(mcp_server_operation_duration_seconds_count{job=~\"$job\", mcp_method_name=\"tools/call\", error_type!=\"\", mcp_k8s_decision!=\"denied\"}[$__range])))",
           "legendFormat": "",
           "refId": "A",
           "instant": true,
-          "format": "table"
+          "format": "table",
+          "interval": "1m"
         }
       ],
       "transformations": [
