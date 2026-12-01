@@ -3934,3 +3934,7 @@ mod funnel_tests;
 #[cfg(test)]
 #[path = "plugins_runtime_tests.rs"]
 mod runtime_tests;
+
+#[cfg(test)]
+#[path = "plugins_contract_tests.rs"]
+mod contract_tests;
