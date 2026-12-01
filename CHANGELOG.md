@@ -162,7 +162,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   existing one, in the application's namespace, before it applies the
   plugin's other objects. Plugins no longer need to emit raw ServiceAccount
   objects, so ServiceAccounts stay managed by deckwatch. This works on
-  provision, refresh and the background re-poll. (#PR)
+  provision, refresh and the background re-poll. (#431)
 
 - **An Observability tab for each application, with OpenTelemetry
   injection.** The application page's new tab (also
@@ -244,7 +244,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `plugin.k8s_apply_failed` error event on the plugin's status (and in the
   provision or refresh response), instead of only a log line. On Deployment
   create and update, deckwatch now creates the ServiceAccounts plugins ask for
-  before it applies their other objects. (#PR)
+  before it applies their other objects. (#431)
 - **The bundled dashboards read MCP tool calls from the OTLP histogram.**
   `deckwatch-mcp.json` and the AI / MCP row of `deckwatch-overview.json` use
   `mcp_server_operation_duration_seconds_{count,bucket}` with the
