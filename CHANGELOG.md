@@ -19,6 +19,14 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **The MCP server instructions start with deckwatch's rules and pointers
+  to the new skills; your global MCP Tuning guidance now follows them.** It
+  used to come first. Clients may keep only the start of the instructions
+  (Claude Code keeps the first 2,048 characters by default): deckwatch's
+  rules and skill pointers take about 1,100, so keep the global guidance
+  (Settings → MCP Tuning) short, or move details into the per-group hints,
+  which go into tool descriptions. See
+  [docs/MCP.md](docs/MCP.md#steering). (#439)
 - **The MCP endpoint also speaks protocol revision 2026-07-28.** Nothing to
   configure, and clients on 2025-11-25 (the `initialize` handshake) are served
   exactly as before. A 2026-07-28 request carries `MCP-Protocol-Version`,
@@ -176,6 +184,31 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Added
 
+- **Agent Skills over MCP.** 2026-07-28 clients now get step-by-step
+  skills through the MCP Skills extension (`io.modelcontextprotocol/skills`):
+  `deploy-app` (an application, its Deployment, a Service or Ingress, GitOps
+  over HTTPS, namespace-scoped Secrets), `app-status` (a health check of an
+  application), `troubleshoot-app` (a failing application's workloads,
+  builds and plugins), `gitops-builds` (GitOps setup, builds and build
+  failures), and mcp-k8s's `safe-rollout`. `server/discover` declares
+  `resources` and the extension; `skills/list`, `skills/get`,
+  `resources/directory/read`, `resources/list` and `resources/read` of
+  `skill://<skill>/<path>` serve them, with `ttlMs: 60000` and `private`.
+  Claude Code shows them as `<server>:<skill>`. 2025-11-25 clients don't see
+  them and get the same rules in the server instructions. See
+  [docs/MCP.md](docs/MCP.md#skills). (#439, #430)
+- **Plugins can ship skills.** A plugin's `metadata()` can return `skills`
+  (deckwatch-plugin-sdk 0.10.2), and deckwatch serves them while the plugin
+  is enabled and loaded, and drops them when it's disabled, removed or
+  reloaded without them. Their names start with the plugin's `metadata.name`
+  and `-`. Each entry is read on its own, so a malformed one is dropped with
+  a `plugin.output_invalid` warning and the rest of the metadata still
+  loads; a skill that breaks the SDK's rules (including 1 MB for all of a
+  plugin's skills) is left out with a `plugin.output_invalid` warning, and
+  one with a built-in skill's name with `plugin.policy_rejected`. A built-in
+  skill wins a name clash; between plugins, or two configured instances of
+  one plugin, the first in the settings order wins. At most 100 skills are
+  served. See [docs/PLUGINS.md](docs/PLUGINS.md#agent-skills). (#439)
 - **MCP protocol revision 2026-07-28, next to 2025-11-25,** on the same
   `POST /mcp`, decided per request with the mcp-k8s library's protocol
   helpers. A request whose `params._meta` carries
@@ -292,6 +325,16 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Changed
 
+- **The MCP server instructions and some tool descriptions point at the
+  skills.** The instructions (in `initialize` and `server/discover`) keep
+  deckwatch's rules for every client: check metrics before raising limits,
+  HTTPS for GitOps, namespace-scoped Secrets, no hand-made IRSA annotations
+  when the AWS RDS plugin is on. They add which skill to load for which task
+  ("before deploying or exposing an application, load deploy-app", ...), and
+  carry mcp-k8s's guidance for its tools in a shorter form, so the whole
+  default text is about 1,500 characters. `create_application`,
+  `create_ingress`, `get_application`, `set_gitops`, `trigger_build` and
+  `update_deployment` end with a one-line pointer to their skill. (#439)
 - **Failing to create a plugin's ServiceAccount is now reported**, as a
   `plugin.k8s_apply_failed` error event on the plugin's status (and in the
   provision or refresh response), instead of only a log line. On Deployment
@@ -462,6 +505,12 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Internal and CI
 
+- deckwatch's built-in skills live in the top-level `skills/` directory and
+  are embedded at build time (the Dockerfile copies it). Tests check that
+  every file there is embedded, that the skills pass mcp-k8s's skill lint
+  against every tool deckwatch lists (each tool a skill names exists), and
+  that the SDK's pinned `metadata_with_skills_json` reads and serves as the
+  SDK writes it. (#439)
 - `tests/deprecated_mcp_metrics.rs` fails if mcp-k8s's deprecated metric names
   appear in `src/`, `frontend/src/` or `dashboards/`. The dashboard tests
   check that the MCP queries filter on the job variable and never mix in
