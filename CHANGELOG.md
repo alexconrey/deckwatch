@@ -19,6 +19,12 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **A REST deployment update keeps the container's resources unless it sets
+  them.** `PUT /api/namespaces/{ns}/deployments/{name}` used to remove the
+  first container's CPU and memory requests and limits whenever the request
+  left out both `resource_requests` and `resource_limits` (see Fixed). A
+  client that cleared them that way must now send both as `{}`; the web UI's
+  edit form does when every resource field is empty.
 - **The MCP endpoint also speaks protocol revision 2026-07-28.** Nothing to
   configure, and clients on 2025-11-25 (the `initialize` handshake) are served
   exactly as before. A 2026-07-28 request carries `MCP-Protocol-Version`,
@@ -184,6 +190,24 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Added
 
+- **The Deployment's own annotations in the REST API, so a REST call can opt a
+  Deployment in to a plugin.** `POST /api/namespaces/{ns}/deployments` and
+  `PUT /api/namespaces/{ns}/deployments/{name}` take `annotations`, the
+  Deployment's `metadata.annotations`, which plugins read to decide whether to
+  act. They're in place before the plugins run, so the plugin's changes go out
+  in the same write. An update merges them: a key with a value is added or
+  replaced, a key set to `null` is removed, and the others are kept, so an
+  update of only `annotations` changes nothing else. `pod_annotations` still
+  sets the pod template's annotations, which plugins don't read. Opting an
+  existing Deployment in used to take the YAML editor, kubectl or
+  `apply_manifest`, then another save. The annotations deckwatch writes itself
+  to keep track of what plugins and its reconcilers changed
+  (`deckwatch.plugin-env/<plugin>`, `deckwatch.plugin-sidecar/<plugin>`,
+  `deckwatch.plugin-sa/<plugin>`, `plugins.deckwatch.io/fields-owner` and
+  `observability.deckwatch.io/otel-env`) are refused with 400, naming them,
+  and MCP `create_deployment` refuses them in its `annotations` too. Plugins'
+  opt-in keys aren't refused, under `deckwatch.io/` or `<plugin>.deckwatch.io/`
+  either. See [docs/PLUGINS.md](docs/PLUGINS.md#opt-in-annotations).
 - **MCP protocol revision 2026-07-28, next to 2025-11-25,** on the same
   `POST /mcp`, decided per request with the mcp-k8s library's protocol
   helpers. A request whose `params._meta` carries
@@ -361,6 +385,12 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **Saving a Deployment's pod labels and annotations, or its node affinity,
+  no longer removes its container's CPU and memory requests and limits.** The
+  REST update replaced the first container's resources on every call, so a
+  save that didn't include them, as these two editors' don't, removed them,
+  and the pods restarted without them. Now an update replaces the resources
+  only when it gives `resource_requests` or `resource_limits`, as with ports.
 - **MCP `create_deployment`, `update_deployment` and `create_application`
   now run plugins, as the web UI and REST API do.** No MCP write ran them, so
   a Deployment an agent created or updated got no plugin env vars, sidecars,

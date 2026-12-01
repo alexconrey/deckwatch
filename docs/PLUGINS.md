@@ -89,8 +89,12 @@ rollout):
 | Update a Deployment | `PUT /api/namespaces/{ns}/deployments/{name}` | `update_deployment` |
 | A new application's starter Deployment | `POST /api/namespaces/{ns}/applications` with `create_deployment` or `git` | `create_application` (`create_deployment` defaults to true) |
 
-Every one of them runs the same plugin step. The plugins see the
-Deployment's annotations and its pod template's labels, and their results are
+Every one of them runs the same plugin step, on the Deployment as the write
+leaves it. The plugins see its annotations, including the ones the same
+request sets (`annotations` on the REST create and update, or MCP
+`create_deployment`'s), so a Deployment opted in to a plugin gets the plugin's
+changes in that write (see [Opt-in annotations](#opt-in-annotations)). They
+also see its pod template's labels. Their results are
 handled the same way: the same env vars, sidecars, init containers, volumes and
 ServiceAccount in the Deployment, the same annotations recording them, the same
 Kubernetes objects and ServiceAccounts applied once the Deployment is written,
@@ -108,9 +112,12 @@ loaded, the tools are mcp-k8s's, unchanged. (`create_application` is one of
 deckwatch's own tools, which the guardrails don't check.) Some details:
 
 - `create_deployment` takes the opt-in annotations (`annotations`, the
-  Deployment's, which plugins read) and labels (`labels`). `update_deployment`
-  can't change a Deployment's annotations; it runs the plugins with the ones
-  the Deployment has.
+  Deployment's, which plugins read) and labels (`labels`). As through the REST
+  API, deckwatch refuses its own [bookkeeping
+  annotations](#annotation-tracking) there, before mcp-k8s runs.
+  `update_deployment` can't change a Deployment's annotations yet; it runs the
+  plugins with the ones the Deployment has. Opt an existing Deployment in with
+  the REST update's `annotations`.
 - A Deployment created over MCP gets mcp-k8s's secure defaults before the
   plugins run. One of them leaves out the ServiceAccount token
   (`automountServiceAccountToken: false`) when the call names no service
@@ -130,8 +137,8 @@ kubectl, GitOps tools and deckwatch's own image updates after a build, MCP
 change one thing (scale, restart, rollback, probes and containers in the UI or
 the REST API, and over MCP `scale_application`, `restart_application`,
 `scale_deployment`, `restart_deployment`, `rollback_deployment`,
-`update_deployment_labels`, `update_deployment_annotations` and
-`update_deployment_affinity`). A Deployment
+`update_deployment_labels`, `update_deployment_annotations` (the pod
+template's annotations) and `update_deployment_affinity`). A Deployment
 changed only these ways gets its plugins' changes the next time one of the
 writes above saves it. Separately, the reconcile loop applies an application's
 provisioned resources to its workloads every 10 seconds.
@@ -323,31 +330,59 @@ Reference the entry by name in the plugin config:
 
 ## Opt-in annotations
 
-Plugins act only on deployments that carry specific annotations. The annotation keys are entirely defined by the plugin — deckwatch does not prescribe them. Operators add annotations to deployments through:
+Plugins act only on deployments that carry specific annotations: the
+Deployment's own (`metadata.annotations`), which deckwatch passes to `apply()`
+as `annotations`. The annotation keys are entirely defined by the plugin —
+deckwatch does not prescribe them; each plugin's README names its own. Set
+them in the write that should run the plugin, and it acts in that same write:
 
-**deckwatch UI** — Deployment → YAML editor:
+**A new Deployment:** `annotations` in the create, through the REST API
+(`POST /api/namespaces/{ns}/deployments`) or MCP `create_deployment`:
+
+```json
+{
+  "name": "my-app",
+  "image": "registry.example.com/my-app:1.4.2",
+  "annotations": { "myorg.io/vault": "enabled", "myorg.io/mesh": "enabled" }
+}
+```
+
+**An existing Deployment:** `annotations` in the REST update,
+`PUT /api/namespaces/{ns}/deployments/{name}`. They're merged into the
+Deployment's: a key with a value is added or replaced, a key set to `null` is
+removed, and the others are kept. The update needs no other field, and the
+fields it leaves out are kept:
+
+```bash
+curl -X PUT https://deckwatch.example.com/api/namespaces/my-namespace/deployments/my-app \
+  -H 'Content-Type: application/json' \
+  -d '{"annotations": {"myorg.io/vault": "enabled", "myorg.io/mesh": null}}'
+```
+
+MCP `update_deployment` can't set the Deployment's annotations yet.
+
+**Not these:** anything named `pod_annotations` (in the REST update, and in
+MCP `create_deployment` and `update_deployment`) and the MCP tool
+`update_deployment_annotations`, which merges the keys it's given into them,
+set the pod template's annotations (`spec.template.metadata.annotations`).
+Plugins don't read those.
+
+The annotations deckwatch writes itself can't be set this way (see
+[Annotation tracking](#annotation-tracking)).
+
+The YAML editor, kubectl and GitOps can add the annotations too, but don't run
+the plugins: they run the next time deckwatch creates or updates the
+Deployment (see [Which writes run plugins](#which-writes-run-plugins)):
+
 ```yaml
 metadata:
   annotations:
     myorg.io/vault: "enabled"
-    myorg.io/mesh: "enabled"
 ```
 
-**kubectl**:
 ```bash
-kubectl annotate deployment my-app \
-  myorg.io/vault=enabled \
-  myorg.io/mesh=enabled \
-  -n my-namespace
+kubectl annotate deployment my-app myorg.io/vault=enabled -n my-namespace
 ```
-
-**GitOps** — commit the annotation to the deployment manifest in the GitOps repo.
-
-**MCP** — pass it in `create_deployment`'s `annotations`.
-
-Adding an annotation with the YAML editor, kubectl or GitOps doesn't run the
-plugins by itself: they run the next time deckwatch creates or updates the
-Deployment (see [Which writes run plugins](#which-writes-run-plugins)).
 
 ---
 
@@ -359,8 +394,20 @@ Deckwatch records what each plugin injected using deployment-level annotations. 
 |---|---|---|
 | `deckwatch.plugin-env/<plugin-name>` | `VAR_ONE,VAR_TWO` | Comma-separated env var names injected by this plugin |
 | `deckwatch.plugin-sidecar/<plugin-name>` | `mesh-agent,log-shipper` | Comma-separated sidecar names injected by this plugin |
+| `deckwatch.plugin-sa/<plugin-name>` | `my-app-vault` | The ServiceAccount deckwatch bound the pods to for this plugin |
 
 These annotations are how deckwatch knows what to clean up if a plugin is disabled and the deployment is next updated.
+
+Changing them through `annotations` is refused, naming the keys: by the REST
+create and update (with 400) and by MCP `create_deployment`. So is changing
+the annotations deckwatch's reconcilers keep on the workloads they patch:
+`plugins.deckwatch.io/fields-owner`
+([provisioned resources](DEPLOYMENTS.md#sidecar-containers-plugins)) and
+`observability.deckwatch.io/otel-env`
+([OpenTelemetry injection](TRACING.md#5-exporting-from-your-workloads)). An
+update may send one back with the value it already has. Plugins' own keys are
+never refused, even under `deckwatch.io/` or `<plugin>.deckwatch.io/`. The
+YAML editor and kubectl can still change them all.
 
 ---
 
@@ -656,7 +703,7 @@ If a plugin's calls really need longer, raise `DECKWATCH_PLUGIN_CALL_TIMEOUT`.
 
 ### Plugin loaded but not injecting
 
-- Verify the deployment has the annotation the plugin checks for
+- Verify the deployment has the annotation the plugin checks for, on the Deployment itself (`metadata.annotations`), not on its pod template
 - Check that the annotation value matches exactly (case-sensitive, e.g. `"enabled"` not `"true"`)
 - Check the `plugin_events` in the deployment create/update response (the UI shows them after saving; MCP `create_deployment` and `update_deployment` add them to their result), or look for `plugin event:` lines in the deckwatch logs. A `plugin.trap`, `plugin.timeout` or `plugin.output_invalid` code means the plugin failed and was skipped.
 - Check how the Deployment was last changed: only [some writes](#which-writes-run-plugins) run plugins.

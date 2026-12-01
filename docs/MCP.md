@@ -194,6 +194,29 @@ Resource IDs come from each plugin's metadata; `GET /api/plugins` lists them
 under `resources[].id`. The available sidecar plugins are listed in
 [Deployments](DEPLOYMENTS.md#sidecar-containers-plugins).
 
+### Opting a deployment in to a plugin
+
+```
+> create the payments deployment in staging with the vault plugin turned on
+```
+
+Plugins that act on a single deployment check its own annotations
+(`metadata.annotations`) for an opt-in key, which the plugin's README names.
+Claude Code will:
+1. Call `list_plugins` to check that the plugin is loaded
+2. Call `create_deployment` with the opt-in key in `annotations`, not
+   `pod_annotations`. The plugin runs in that create, and the result ends with
+   its events.
+
+`pod_annotations` and `update_deployment_annotations` (which merges the keys
+it's given into them) set the pod template's annotations, which plugins don't
+read. `update_deployment` can't set a Deployment's annotations yet: an
+existing Deployment is opted in with the REST API's update, `annotations` in
+`PUT /api/namespaces/{ns}/deployments/{name}` (see
+[Opt-in annotations](PLUGINS.md#opt-in-annotations)). `create_deployment`
+refuses the annotations deckwatch keeps its own bookkeeping in, as the REST
+API does.
+
 ### Setting up GitOps for a deployment
 
 ```
