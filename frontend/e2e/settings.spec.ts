@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
-import { COLLECTOR_URL, GATEWAY_URL, movedOutbound } from "./support/data";
+import { COLLECTOR_URL, GATEWAY_URL, GRAFANA_URL, movedOutbound } from "./support/data";
 import { choose, row } from "./support/ui";
 
 /**
@@ -208,10 +208,48 @@ test.describe("Settings: OpenTelemetry export", () => {
     expect((put.body as { observability: unknown }).observability).toEqual({
       otlp_endpoint: "https://otel-collector.platform.internal",
       otlp_metrics_endpoint: "http://prometheus.monitoring:9090/api/v1/otlp/v1/metrics",
+      grafana_url: GRAFANA_URL,
+      grafana_mcp_dashboard_uid: "",
     });
     await expect(page.getByText("Settings saved")).toBeVisible();
     // Where each signal goes now and after a restart is reloaded.
     await expect.poll(() => mockApi.requests("GET", "/settings/observability").length).toBe(2);
+  });
+});
+
+test.describe("Settings: Grafana link", () => {
+  test("a link opens the Observability section, and the Grafana fields are checked and saved", async ({
+    app,
+    page,
+    mockApi,
+  }) => {
+    await app.goto("/settings?section=observability");
+    const url = page.getByRole("textbox", { name: "Grafana URL" });
+    const uid = page.getByRole("textbox", { name: "MCP dashboard uid" });
+    await expect(url).toHaveValue(GRAFANA_URL);
+    await expect(uid).toHaveAttribute("placeholder", "deckwatch-mcp");
+    await expect(page.getByTestId("grafana-link")).toContainText(`${GRAFANA_URL}/d/deckwatch-mcp`);
+
+    await url.fill("https://admin:secret@grafana.example.com");
+    await expect(page.getByText("Must not contain a username or password.")).toBeVisible();
+    await page.getByRole("button", { name: "Save" }).first().click();
+    await expect(page.getByRole("alert").filter({ hasText: "Grafana URL: Must not contain a username" })).toBeVisible();
+    expect(mockApi.requests("PUT", "/settings")).toHaveLength(0);
+
+    await url.fill("https://grafana.platform.example.com/grafana");
+    await uid.fill("team-mcp");
+    await expect(page.getByTestId("grafana-link")).toContainText(
+      "https://grafana.platform.example.com/grafana/d/team-mcp",
+    );
+    await page.getByRole("button", { name: "Save" }).first().click();
+    const put = await mockApi.waitForRequest("PUT", "/settings");
+    expect((put.body as { observability: unknown }).observability).toEqual({
+      otlp_endpoint: COLLECTOR_URL,
+      otlp_metrics_endpoint: "",
+      grafana_url: "https://grafana.platform.example.com/grafana",
+      grafana_mcp_dashboard_uid: "team-mcp",
+    });
+    await expect(page.getByText("Settings saved")).toBeVisible();
   });
 });
 

@@ -139,7 +139,12 @@ function settings(): DeckwatchSettings {
       deployments: "Always check metrics before recommending resource changes.",
     },
     marketplace_url: MARKETPLACE_URL,
-    observability: { otlp_endpoint: COLLECTOR_URL, otlp_metrics_endpoint: "" },
+    observability: {
+      otlp_endpoint: COLLECTOR_URL,
+      otlp_metrics_endpoint: "",
+      grafana_url: GRAFANA_URL,
+      grafana_mcp_dashboard_uid: "",
+    },
   };
 }
 
@@ -147,6 +152,9 @@ function settings(): DeckwatchSettings {
 
 /** The OpenTelemetry Collector deckwatch exports its own traces and logs to. */
 export const COLLECTOR_URL = "http://otel-collector.observability:4318";
+
+/** The Grafana with deckwatch's dashboards, where the MCP activity page links. */
+export const GRAFANA_URL = "https://grafana.example.com";
 
 function fromSettings(signal: "traces" | "logs", base = COLLECTOR_URL): OtlpSignalExport {
   return {

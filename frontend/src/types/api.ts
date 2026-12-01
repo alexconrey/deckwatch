@@ -721,16 +721,21 @@ export interface BindingStatus {
 // --- deckwatch's own telemetry (src/telemetry/endpoints.rs) ---
 
 /**
- * Where deckwatch sends its own traces, log lines and metrics over OTLP/HTTP
- * (`observability` in the settings document). Read at startup: a change
- * applies when deckwatch restarts. An OTEL_EXPORTER_OTLP_*ENDPOINT variable
- * wins, per signal. "" = not set.
+ * Where deckwatch sends its own traces, log lines and metrics over OTLP/HTTP,
+ * and the Grafana the MCP activity page links to (`observability` in the
+ * settings document). The OTLP endpoints are read at startup: a change
+ * applies when deckwatch restarts, and an OTEL_EXPORTER_OTLP_*ENDPOINT
+ * variable wins, per signal. The Grafana link applies at once. "" = not set.
  */
 export interface ObservabilitySettings {
   /** OTLP/HTTP base URL of a collector, for traces and logs; /v1/traces and /v1/logs are appended. */
   otlp_endpoint: string;
   /** Full URL of an OTLP metrics receiver (Prometheus: /api/v1/otlp/v1/metrics), used as is. */
   otlp_metrics_endpoint: string;
+  /** Base URL of the Grafana with deckwatch's dashboards. */
+  grafana_url: string;
+  /** The MCP dashboard's uid in that Grafana; "" = deckwatch-mcp, the bundled dashboard's. */
+  grafana_mcp_dashboard_uid: string;
 }
 
 export type OtlpSignal = "traces" | "metrics" | "logs";

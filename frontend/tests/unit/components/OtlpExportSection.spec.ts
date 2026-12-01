@@ -53,7 +53,7 @@ afterEach(() => localStorage.clear());
 describe("OtlpExportSection", () => {
   it("loads the export status and shows where each signal goes", async () => {
     const fetchMock = mockFetchOnce({ body: status() });
-    const wrapper = mountSection({ otlp_endpoint: COLLECTOR, otlp_metrics_endpoint: "" });
+    const wrapper = mountSection({ ...emptyObservability(), otlp_endpoint: COLLECTOR });
     await flushPromises();
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -158,7 +158,7 @@ describe("OtlpExportSection", () => {
     await input.setValue(COLLECTOR);
     await flushPromises();
     expect(wrapper.text()).not.toContain("Must not contain a username or password.");
-    expect(wrapper.props("modelValue")).toEqual({ otlp_endpoint: COLLECTOR, otlp_metrics_endpoint: "" });
+    expect(wrapper.props("modelValue")).toEqual({ ...emptyObservability(), otlp_endpoint: COLLECTOR });
   });
 
   it("reports a status that can't be loaded", async () => {
