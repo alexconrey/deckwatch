@@ -430,3 +430,7 @@ pub fn with_skill_hint(mut tool: serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 #[path = "mcp_skills_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mcp_plugin_skills_tests.rs"]
+mod plugin_skills_tests;

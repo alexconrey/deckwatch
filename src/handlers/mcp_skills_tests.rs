@@ -493,3 +493,28 @@ fn every_listed_tool_description_fits_clients_limits() {
         );
     }
 }
+
+/// The order of the server instructions: deckwatch's rules and the skill
+/// pointers, then the operator's global guidance, then the Kubernetes tool
+/// guidance, plugin blocks and agent feedback.
+#[tokio::test]
+async fn the_rules_and_pointers_come_before_the_operators_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::plugin_fixture::test_state(dir.path(), vec![], None).await;
+    let mut s = crate::handlers::settings::load_settings_from_db(&state).await;
+    s.mcp_tuning.global = Some("Org guidance: name namespaces team-<name>.".to_string());
+    s.agent_feedback_enabled = true;
+    crate::handlers::settings::upsert_settings_to_db_pub(&state.db, &s)
+        .await
+        .unwrap();
+    let text = crate::handlers::mcp::server_instructions(&state)
+        .await
+        .unwrap();
+    let parts: Vec<&str> = text.split("\n\n").collect();
+    assert_eq!(parts[0], RULES);
+    assert_eq!(parts[1], SKILL_POINTERS);
+    assert_eq!(parts[2], "Org guidance: name namespaces team-<name>.");
+    assert_eq!(parts[3], KUBERNETES_TOOLS);
+    assert!(parts[4].starts_with("Agent feedback is enabled."), "{text}");
+    assert_eq!(parts.len(), 5, "{text}");
+}

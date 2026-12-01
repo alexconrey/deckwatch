@@ -697,6 +697,162 @@ async fn extensions_plug_into_discover_and_dispatch() {
     assert_eq!(resp["error"]["code"], -32601);
 }
 
+/// `sha256:<hex>` of `text`, as skill manifests write digests.
+fn digest(text: &str) -> String {
+    format!("sha256:{}", crate::plugins::sha256_hex(text.as_bytes()))
+}
+
+/// The Skills extension's flow over the real handler: list the skills, get
+/// one, load and verify its `SKILL.md` against the manifest, browse a
+/// directory, read a supporting file, and the errors.
+#[tokio::test]
+async fn skills_over_2026_07_28() {
+    let (_dir, state) = state().await;
+    let (status, list) = post_modern(&state, json!(1), "skills/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let result = &list["result"];
+    assert_complete(result);
+    assert_cache(result, 60_000, "private");
+    let skills = result["skills"].as_array().unwrap();
+    let names: Vec<&str> = skills
+        .iter()
+        .map(|s| s["frontmatter"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "app-status",
+            "deploy-app",
+            "gitops-builds",
+            "safe-rollout",
+            "troubleshoot-app"
+        ]
+    );
+    for skill in skills {
+        assert!(skill["frontmatter"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Use when"));
+    }
+
+    // An entry has the complete manifest, digests of the bytes served.
+    let deploy = skills
+        .iter()
+        .find(|s| s["uri"] == "skill://deploy-app/SKILL.md")
+        .unwrap();
+    let deploy_md = include_str!("../../skills/deploy-app/SKILL.md");
+    assert_eq!(
+        deploy["resources"],
+        json!([{"uri": "skill://deploy-app/SKILL.md", "digest": digest(deploy_md), "size": deploy_md.len()}])
+    );
+    let (status, got) = post_modern(
+        &state,
+        json!(2),
+        "skills/get",
+        json!({"uri": "skill://deploy-app/SKILL.md"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["result"]["skill"], *deploy);
+    assert_complete(&got["result"]);
+
+    // Load it: the bytes match the manifest.
+    let (status, read) = post_modern(
+        &state,
+        json!(3),
+        "resources/read",
+        json!({"uri": "skill://deploy-app/SKILL.md"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let content = &read["result"]["contents"][0];
+    assert_eq!(content["mimeType"], "text/markdown");
+    let text = content["text"].as_str().unwrap();
+    assert_eq!(
+        digest(text),
+        deploy["resources"][0]["digest"].as_str().unwrap()
+    );
+    assert_cache(&read["result"], 60_000, "private");
+
+    // Browse a skill's directory and read a supporting file.
+    let (_, dir) = post_modern(
+        &state,
+        json!(4),
+        "resources/directory/read",
+        json!({"uri": "skill://gitops-builds"}),
+    )
+    .await;
+    let children: Vec<(&str, &str)> = dir["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap(), r["mimeType"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        children,
+        [
+            ("SKILL.md", "text/markdown"),
+            ("references", "inode/directory")
+        ]
+    );
+    let (_, file) = post_modern(
+        &state,
+        json!(5),
+        "resources/read",
+        json!({"uri": "skill://gitops-builds/references/build-failures.md"}),
+    )
+    .await;
+    assert_eq!(
+        file["result"]["contents"][0]["text"],
+        include_str!("../../skills/gitops-builds/references/build-failures.md")
+    );
+
+    // mcp-k8s's safe-rollout, as the library bundles it.
+    let safe = skills
+        .iter()
+        .find(|s| s["frontmatter"]["name"] == "safe-rollout")
+        .unwrap();
+    assert_eq!(safe["uri"], "skill://safe-rollout/SKILL.md");
+
+    // resources/list: each skill's SKILL.md; no resource templates.
+    let (_, resources) = post_modern(&state, json!(6), "resources/list", json!({})).await;
+    let uris: Vec<&str> = resources["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(uris.len(), 5);
+    assert!(
+        uris.contains(&"skill://troubleshoot-app/SKILL.md"),
+        "{uris:?}"
+    );
+    assert_cache(&resources["result"], 60_000, "private");
+    let (_, templates) = post_modern(&state, json!(7), "resources/templates/list", json!({})).await;
+    assert_eq!(templates["result"]["resourceTemplates"], json!([]));
+    assert_cache(&templates["result"], 300_000, "public");
+
+    // Errors: an unknown skill or file is invalid params, with the URI.
+    for (method, uri) in [
+        ("skills/get", "skill://troubleshoot-workload/SKILL.md"),
+        ("resources/read", "skill://deploy-app/missing.md"),
+        ("resources/read", "file:///etc/hosts"),
+        ("resources/directory/read", "skill://deploy-app/SKILL.md"),
+    ] {
+        let (status, resp) = post_modern(&state, json!(8), method, json!({"uri": uri})).await;
+        assert_eq!(status, StatusCode::OK, "{method} {uri}");
+        assert_eq!(resp["error"]["code"], -32602, "{method} {uri}: {resp}");
+        assert_eq!(resp["error"]["data"]["uri"], uri, "{method} {uri}");
+    }
+    let (_, resp) = post_modern(&state, json!(9), "resources/read", json!({})).await;
+    assert_eq!(resp["error"]["code"], -32602);
+
+    // 2025-11-25 clients don't see skills.
+    let (status, _, resp) = post(&state, &[], legacy(json!(10), "skills/list", json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp["error"]["code"], -32601);
+}
+
 #[test]
 fn a_tool_error_result_counts_as_a_failed_request() {
     let request: JsonRpcRequest =
