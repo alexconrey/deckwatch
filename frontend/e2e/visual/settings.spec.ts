@@ -139,7 +139,11 @@ eachTheme(() => {
       page,
       mockState,
     }) => {
-      mockState.settings.observability = { otlp_endpoint: MOVED_COLLECTOR_URL, otlp_metrics_endpoint: "" };
+      mockState.settings.observability = {
+        ...mockState.settings.observability!,
+        otlp_endpoint: MOVED_COLLECTOR_URL,
+        otlp_metrics_endpoint: "",
+      };
       mockState.observability = pendingObservability();
       await app.goto("/settings");
       await section(page, "Observability");

@@ -1,23 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { flushPromises, mount } from "@vue/test-utils";
+import { flushPromises, mount, RouterLinkStub } from "@vue/test-utils";
 import { createVuetify } from "vuetify";
 import * as components from "vuetify/components";
 import * as directives from "vuetify/directives";
-import type { AuditEntry, AuditPage, McpActivityResponse } from "@/types/api";
+import type { AuditEntry, AuditPage, ObservabilitySettings } from "@/types/api";
 
-const { mockList, mockActivity, mockSettings } = vi.hoisted(() => ({
+const { mockList, mockSettings } = vi.hoisted(() => ({
   mockList: vi.fn(),
-  mockActivity: vi.fn(),
   mockSettings: vi.fn(),
 }));
 
 vi.mock("@/api/audit", () => ({ auditApi: { list: mockList } }));
-vi.mock("@/api/prometheusQuery", () => ({ prometheusQueryApi: { mcpActivity: mockActivity } }));
 vi.mock("@/api/settings", () => ({ settingsApi: { get: mockSettings } }));
-// Chart.js needs a canvas; the chart itself has its own spec.
-vi.mock("vue-chartjs", () => ({
-  Line: { name: "Line", props: ["data", "options", "plugins"], template: "<canvas />" },
-}));
 
 import McpActivityPage from "@/components/pages/McpActivityPage.vue";
 
@@ -78,31 +72,30 @@ function page(items: AuditEntry[], next_cursor: string | null = null): AuditPage
   return { items, next_cursor };
 }
 
-const activity: McpActivityResponse = {
-  window_seconds: 86400,
-  step_seconds: 300,
-  calls_per_minute: [
-    { label: "ok", points: [{ t: 1, v: 9 }, { t: 2, v: 10 }] },
-    { label: "error", points: [{ t: 2, v: 1 }] },
-  ],
-  apply_manifest_per_minute: [{ label: "ok", points: [{ t: 2, v: 0.5 }] }],
-  p95_seconds: [{ t: 2, v: 0.25 }],
-  tools: [
-    { tool: "list_pods", calls: 180, errors: 2, denied: 0, p95_seconds: 0.1 },
-    { tool: "apply_manifest", calls: 20, errors: 0, denied: 2, p95_seconds: 0.8 },
-  ],
-};
+const GRAFANA = "https://grafana.example.com";
+
+function observability(overrides: Partial<ObservabilitySettings> = {}): ObservabilitySettings {
+  return {
+    otlp_endpoint: "",
+    otlp_metrics_endpoint: "",
+    grafana_url: GRAFANA,
+    grafana_mcp_dashboard_uid: "",
+    ...overrides,
+  };
+}
 
 function mountPage() {
-  return mount(McpActivityPage, { global: { plugins: [vuetify] } });
+  return mount(McpActivityPage, { global: { plugins: [vuetify], stubs: { RouterLink: RouterLinkStub } } });
 }
 
 describe("McpActivityPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockList.mockResolvedValue(page(rows));
-    mockActivity.mockResolvedValue(activity);
-    mockSettings.mockResolvedValue({ tracing: { query_url: "", ui_url: "https://grafana.example.com" } });
+    mockSettings.mockResolvedValue({
+      tracing: { query_url: "", ui_url: GRAFANA },
+      observability: observability(),
+    });
   });
 
   it("lists MCP changes and denials for the window", async () => {
@@ -154,35 +147,54 @@ describe("McpActivityPage", () => {
     expect(w.find("[data-testid='view-trace']").exists()).toBe(false);
   });
 
-  it("shows the metrics from Prometheus", async () => {
+  it("opens the MCP dashboard in Grafana over the window it shows", async () => {
     const w = mountPage();
     await flushPromises();
-    expect(mockActivity).toHaveBeenCalledWith("24h");
-    expect(w.find("[data-testid='kpi-calls']").text()).toBe("200");
-    expect(w.find("[data-testid='kpi-error-rate']").text()).toBe("2.0%");
-    expect(w.find("[data-testid='kpi-denied']").text()).toBe("2");
-    expect(w.find("[data-testid='kpi-p95']").text()).toBe("250 ms");
-    expect(w.findAll("[data-testid='time-series-card']")).toHaveLength(4);
-    const tools = w.find("[data-testid='tool-table']").text();
-    expect(tools).toContain("list_pods");
-    expect(tools).toContain("800 ms");
+    const link = w.find("[data-testid='open-in-grafana']");
+    expect(link.attributes("href")).toBe(`${GRAFANA}/d/deckwatch-mcp?from=now-24h&to=now`);
+    expect(link.attributes("target")).toBe("_blank");
+    expect(link.attributes("rel")).toContain("noopener");
+    expect(w.find("[data-testid='grafana-hint']").exists()).toBe(false);
+
+    await w.find("[data-testid='window-toggle']").findAll("button")[2].trigger("click");
+    await flushPromises();
+    expect(w.find("[data-testid='open-in-grafana']").attributes("href")).toBe(
+      `${GRAFANA}/d/deckwatch-mcp?from=now-7d&to=now`,
+    );
   });
 
-  it("still shows the audit log when Prometheus isn't configured", async () => {
-    mockActivity.mockResolvedValue({
-      ...activity,
-      calls_per_minute: [],
-      apply_manifest_per_minute: [],
-      p95_seconds: [],
-      tools: [],
-      unavailable_reason: "prometheus not configured (set PROMETHEUS_URL ...)",
-    });
+  it("links to the dashboard uid from settings", async () => {
+    mockSettings.mockResolvedValue({ observability: observability({ grafana_mcp_dashboard_uid: "team-mcp" }) });
     const w = mountPage();
     await flushPromises();
-    expect(w.find("[data-testid='metrics-unavailable']").text()).toContain("prometheus not configured");
-    expect(w.find("[data-testid='kpi-row']").exists()).toBe(false);
-    expect(w.findAll("[data-testid='time-series-card']")).toHaveLength(0);
+    expect(w.find("[data-testid='open-in-grafana']").attributes("href")).toBe(
+      `${GRAFANA}/d/team-mcp?from=now-24h&to=now`,
+    );
+  });
+
+  it("says where to set the Grafana URL, and still lists the audit rows", async () => {
+    mockSettings.mockResolvedValue({ tracing: null, observability: observability({ grafana_url: "" }) });
+    const w = mountPage();
+    await flushPromises();
+    expect(w.find("[data-testid='open-in-grafana']").exists()).toBe(false);
+    const hint = w.find("[data-testid='grafana-hint']");
+    expect(hint.text()).toContain("Settings → Observability");
+    expect(hint.findComponent(RouterLinkStub).props("to")).toEqual({
+      name: "Settings",
+      query: { section: "observability" },
+    });
     expect(w.findAll("[data-testid='audit-row']")).toHaveLength(2);
+  });
+
+  it("shows no charts and asks Prometheus nothing", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const w = mountPage();
+    await flushPromises();
+    expect(w.find("canvas").exists()).toBe(false);
+    expect(w.text()).not.toContain("Tool calls per minute");
+    expect(w.text()).not.toContain("Failed or denied calls");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
   });
 
   it("filters the rows and follows the window", async () => {
@@ -195,11 +207,9 @@ describe("McpActivityPage", () => {
     await flushPromises();
     expect(mockList).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "denied", source: "mcp" }));
 
-    mockActivity.mockClear();
     const toggle = w.find("[data-testid='window-toggle']");
     await toggle.findAll("button")[0].trigger("click");
     await flushPromises();
-    expect(mockActivity).toHaveBeenLastCalledWith("1h");
     const since = Date.parse(mockList.mock.calls.at(-1)![0].since);
     expect(Date.now() - since).toBeLessThan(2 * 3600 * 1000);
   });

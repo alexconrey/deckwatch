@@ -122,7 +122,7 @@ eachTheme(() => {
   });
 
   test("observability tab without an OTLP endpoint", async ({ app, page, mockState }) => {
-    mockState.settings.observability = { otlp_endpoint: "", otlp_metrics_endpoint: "" };
+    mockState.settings.observability = { ...mockState.settings.observability!, otlp_endpoint: "", otlp_metrics_endpoint: "" };
     await app.goto("/applications/default/billing");
     await page.getByRole("tab", { name: "Observability" }).click();
     await expect(page.getByTestId("app-otel-no-endpoint")).toBeVisible();

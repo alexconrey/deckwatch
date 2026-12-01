@@ -114,6 +114,19 @@ OpenTelemetry injection on get these endpoints too (never the environment
 variables), within seconds of a change, which restarts their pods once; see
 [TRACING.md](TRACING.md#5-exporting-from-your-workloads).
 
+### Grafana link
+
+`observability.grafana_url` (the base URL of the Grafana with deckwatch's
+dashboards, such as `https://grafana.example.com`) and
+`observability.grafana_mcp_dashboard_uid` (empty means `deckwatch-mcp`, the
+uid of the bundled MCP dashboard) give the MCP activity page its **Open in
+Grafana** link, `<grafana_url>/d/<uid>` over the page's time window. The URL is
+checked like the OTLP endpoints (`http://` or `https://`, no credentials,
+query or fragment), and the uid like Grafana checks one (up to 40 letters,
+digits, `-` and `_`). They apply as soon as they are saved, and every change
+is audit-logged. See [MCP.md](MCP.md#metrics-in-grafana) for importing the
+dashboards.
+
 ### Container registry
 
 The embedded OCI registry is controlled by the Helm chart

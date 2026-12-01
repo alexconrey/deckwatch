@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { gitTokensApi } from "@/api/gitTokens";
 import { ingressclassesApi } from "@/api/ingressclasses";
 import { pluginsApi } from "@/api/plugins";
@@ -13,6 +13,7 @@ import AgentFeedbackPage from "@/components/pages/AgentFeedbackPage.vue";
 import AuditLogPage from "@/components/pages/AuditLogPage.vue";
 import MarketplacePage from "@/components/pages/MarketplacePage.vue";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
+import GrafanaSection from "@/components/settings/GrafanaSection.vue";
 import OutboundEndpointsSection from "@/components/settings/OutboundEndpointsSection.vue";
 import OtlpExportSection from "@/components/settings/OtlpExportSection.vue";
 import McpGuardrailsSection from "@/components/settings/McpGuardrailsSection.vue";
@@ -51,6 +52,7 @@ import type {
 } from "@/types/api";
 
 const router = useRouter();
+const route = useRoute();
 
 const NOTIFICATION_EVENTS: { value: NotificationEventType; title: string; hint: string }[] = [
   { value: "build_completed", title: "Build succeeded", hint: "Fires when a kaniko job promotes a new image" },
@@ -105,7 +107,14 @@ const navItems = computed(() => {
   ];
 });
 
-const section = ref<SectionId>("general");
+// `/settings?section=observability` opens a section directly (links from
+// other pages, such as the MCP activity page's Grafana hint).
+function initialSection(): SectionId {
+  const wanted = route.query.section;
+  return navItemsBase.find((item) => item.id === wanted)?.id ?? "general";
+}
+
+const section = ref<SectionId>(initialSection());
 
 const loading = ref(false);
 const saving = ref(false);
@@ -2176,6 +2185,10 @@ onMounted(load);
           <v-divider class="my-6" />
 
           <OtlpExportSection ref="otlpSection" v-model="observability" />
+
+          <v-divider class="my-6" />
+
+          <GrafanaSection v-model="observability" />
 
           <v-divider class="my-6" />
 

@@ -190,6 +190,7 @@ fn endpoints_come_from_the_settings_validated_again() {
     let (endpoints, problems) = AppEndpoints::from_settings(&ObservabilitySettings {
         otlp_endpoint: format!("{COLLECTOR}/"),
         otlp_metrics_endpoint: PROMETHEUS.to_string(),
+        ..Default::default()
     });
     assert_eq!(endpoints, both());
     assert!(problems.is_empty());
@@ -198,6 +199,7 @@ fn endpoints_come_from_the_settings_validated_again() {
     let (endpoints, problems) = AppEndpoints::from_settings(&ObservabilitySettings {
         otlp_endpoint: "http://user:secret@collector:4318".to_string(),
         otlp_metrics_endpoint: String::new(),
+        ..Default::default()
     });
     assert!(endpoints.is_empty(), "{endpoints:?}");
     assert_eq!(problems.len(), 1);
@@ -1714,6 +1716,7 @@ pub(crate) async fn set_endpoints(state: &AppState, otlp: &str, metrics: &str) {
         observability: Some(ObservabilitySettings {
             otlp_endpoint: otlp.to_string(),
             otlp_metrics_endpoint: metrics.to_string(),
+            ..Default::default()
         }),
         ..Default::default()
     };

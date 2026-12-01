@@ -6,7 +6,7 @@ import type {
   PluginStatus,
   WorkloadInjection,
 } from "@/types/api";
-import { FIXED_NOW, ago, deploymentYaml, manifestFor, mcpActivity, type MockState } from "./data";
+import { FIXED_NOW, ago, deploymentYaml, manifestFor, type MockState } from "./data";
 import { HOLD, type MockApi, apiError, created, noContent, ok } from "./mock-api";
 
 /**
@@ -674,22 +674,6 @@ export function installDefaultRoutes(api: MockApi, state: MockState): void {
     const items = rows.slice(offset, offset + limit);
     return ok({ items, next_cursor: offset + limit < rows.length ? String(offset + limit) : null });
   });
-  api.on("GET", "/prometheus/mcp_activity", (req) =>
-    ok(
-      state.features.prometheus
-        ? mcpActivity(req.query.get("window") ?? "24h")
-        : {
-            window_seconds: 86400,
-            step_seconds: 300,
-            calls_per_minute: [],
-            apply_manifest_per_minute: [],
-            p95_seconds: [],
-            tools: [],
-            unavailable_reason:
-              "prometheus not configured (set PROMETHEUS_URL to the Prometheus that scrapes deckwatch's /metrics)",
-          },
-    ),
-  );
   api.on("GET", "/agent-feedback", () => ok({ items: state.agentFeedback }));
   api.on("PATCH", "/agent-feedback/:id", (req) => {
     const item = state.agentFeedback.find((f) => f.id === req.params.id);

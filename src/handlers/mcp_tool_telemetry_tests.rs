@@ -303,6 +303,99 @@ async fn an_unknown_tool_is_reported_without_its_name() {
     assert!(!haystack.contains("canary47"), "{haystack}");
 }
 
+/// The bundled Grafana dashboards (`dashboards/`) read tool calls from the
+/// duration metric alone, through Prometheus's OTLP receiver
+/// (`mcp_server_operation_duration_seconds`). That works because every tool
+/// call, served by deckwatch or run by mcp-k8s, is a `tools/call`
+/// observation that names its tool and action, with its outcome in
+/// `error.type` and `mcp_k8s.decision`.
+#[tokio::test]
+async fn the_duration_metric_names_every_tool_call_and_its_outcome() {
+    let mut state = echo_state().await;
+    state.allowed_namespaces = vec!["prod".to_string()];
+    let manifest =
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: prod\n";
+    // (tool, arguments, mcp_k8s.action, error.type, mcp_k8s.decision)
+    let cases = [
+        // deckwatch serves these
+        ("list_templates", json!({}), "read", None, "allowed"),
+        (
+            "exec_pod",
+            json!({"namespace": "prod", "pod_name": "web-1", "command": "ls"}),
+            "exec",
+            Some("tool_error"),
+            "allowed",
+        ),
+        // mcp-k8s runs this one (the echo API fails it)
+        (
+            "list_pods",
+            json!({"namespace": "prod"}),
+            "read",
+            Some("tool_error"),
+            "allowed",
+        ),
+        // deckwatch hands these to mcp-k8s
+        (
+            "apply_manifest",
+            json!({ "manifest": manifest }),
+            "write",
+            Some("tool_error"),
+            "allowed",
+        ),
+        (
+            "create_deployment",
+            json!({"namespace": "prod", "name": "web", "image": "nginx"}),
+            "write",
+            Some("tool_error"),
+            "allowed",
+        ),
+        // a guardrail refuses these before any tool runs
+        (
+            "list_pods",
+            json!({"namespace": "kube-system"}),
+            "read",
+            Some("permission_denied"),
+            "denied",
+        ),
+        (
+            "get_monitoring",
+            json!({"namespace": "kube-system", "deployment_name": "web"}),
+            "read",
+            Some("permission_denied"),
+            "denied",
+        ),
+        // mcp-k8s's workload policy refuses this one inside the library
+        (
+            "create_service",
+            json!({"namespace": "prod", "name": "web", "type": "LoadBalancer"}),
+            "write",
+            Some("permission_denied"),
+            "denied",
+        ),
+    ];
+    for (tool, args, action, error_type, decision) in cases {
+        let (_, captured) = capture(post(&state, HeaderMap::new(), call(tool, args))).await;
+        let r = one_request(&captured, tool);
+        assert_eq!(
+            r.metric_field(semconv::MCP_METHOD_NAME),
+            Some(semconv::TOOLS_CALL),
+            "{tool}"
+        );
+        assert_eq!(r.metric_field(semconv::GEN_AI_TOOL_NAME), Some(tool));
+        assert_eq!(
+            r.metric_field(semconv::MCP_K8S_ACTION),
+            Some(action),
+            "{tool}"
+        );
+        assert_eq!(r.metric_field(semconv::ERROR_TYPE), error_type, "{tool}");
+        assert_eq!(
+            r.metric_field(semconv::MCP_K8S_DECISION),
+            Some(decision),
+            "{tool}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn other_methods_are_one_span_one_metric_event_one_log_line() {
     let state = echo_state().await;
@@ -476,10 +569,16 @@ fn counter(exposition: &str, series: &str) -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
+/// `deckwatch_mcp_tool_calls_total` counts the tool calls deckwatch serves
+/// itself, never the ones mcp-k8s runs, including those a deckwatch tool
+/// hands on: mcp-k8s counts those in its own Prometheus metrics, which
+/// deckwatch doesn't read. (The OpenTelemetry duration metric counts every
+/// call once, whoever serves it; see
+/// `the_duration_metric_names_every_tool_call_and_its_outcome`.)
 #[test]
-fn a_tool_call_is_counted_once() {
+fn deckwatch_counts_only_the_tool_calls_it_serves() {
     let text = prometheus_after(vec![
-        // Interceptors that hand the call to mcp-k8s: counted by mcp-k8s.
+        // Interceptors that hand the call to mcp-k8s.
         call(
             "create_deployment",
             json!({"namespace": "prod", "name": "web", "image": "nginx"}),
@@ -488,7 +587,7 @@ fn a_tool_call_is_counted_once() {
             "restart_deployment",
             json!({"namespace": "prod", "name": "web"}),
         ),
-        // deckwatch serves these itself: counted by deckwatch.
+        // deckwatch serves these itself.
         call(
             "exec_pod",
             json!({"namespace": "prod", "pod_name": "web-1", "command": "ls"}),
@@ -507,28 +606,13 @@ fn a_tool_call_is_counted_once() {
             &format!("deckwatch_mcp_tool_calls_total{{tool=\"{tool}\",status=\"{status}\"}}"),
         )
     };
-    let library = |tool: &str, status: &str| {
-        counter(
-            &text,
-            &format!("mcp_k8s_tool_calls_total{{tool=\"{tool}\",status=\"{status}\"}}"),
-        )
-    };
-    assert_eq!(library("create_deployment", "error"), Some(1), "{text}");
-    assert_eq!(library("restart_deployment", "error"), Some(1), "{text}");
-    assert_eq!(library("list_pods", "error"), Some(1), "{text}");
     assert_eq!(deckwatch("exec_pod", "error"), Some(1), "{text}");
     assert_eq!(deckwatch("update_deployment", "error"), Some(1), "{text}");
     assert_eq!(deckwatch("list_templates", "ok"), Some(1), "{text}");
     for tool in ["create_deployment", "restart_deployment", "list_pods"] {
         assert!(
             !text.contains(&format!("deckwatch_mcp_tool_calls_total{{tool=\"{tool}\"")),
-            "{tool} counted twice:\n{text}"
-        );
-    }
-    for tool in ["exec_pod", "update_deployment", "list_templates"] {
-        assert!(
-            !text.contains(&format!("mcp_k8s_tool_calls_total{{tool=\"{tool}\"")),
-            "{tool} counted twice:\n{text}"
+            "{tool} counted by deckwatch:\n{text}"
         );
     }
 }

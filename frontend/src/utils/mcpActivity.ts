@@ -1,14 +1,7 @@
-// Helpers for the MCP activity page: reading MCP audit rows and turning the
-// activity metrics into the series and figures the page shows.
+// Helpers for the MCP activity page: its time windows, and reading MCP audit
+// rows.
 
-import type {
-  AuditEntry,
-  LabeledSeries,
-  McpActivityWindow,
-  McpAuditDetail,
-  TimePoint,
-  ToolActivity,
-} from "@/types/api";
+import type { AuditEntry, McpActivityWindow, McpAuditDetail } from "@/types/api";
 
 export const WINDOWS: { value: McpActivityWindow; title: string; seconds: number }[] = [
   { value: "1h", title: "Last hour", seconds: 3600 },
@@ -83,79 +76,3 @@ export function outcomeMeta(outcome: string): OutcomeMeta {
 
 export const ACTIONS = ["write", "delete", "exec", "read"] as const;
 export const OUTCOME_VALUES = ["ok", "error", "denied", "cancelled"] as const;
-
-/** Point-wise sum of several series (the outcomes of one metric). */
-export function sumSeries(series: LabeledSeries[]): TimePoint[] {
-  const byTime = new Map<number, number>();
-  for (const s of series) {
-    for (const p of s.points) byTime.set(p.t, (byTime.get(p.t) ?? 0) + p.v);
-  }
-  return [...byTime.entries()].sort(([a], [b]) => a - b).map(([t, v]) => ({ t, v }));
-}
-
-/**
- * The share of calls that failed or were denied, in percent, per point.
- * Points without calls are left out rather than drawn as 0%.
- */
-export function errorRateSeries(series: LabeledSeries[]): TimePoint[] {
-  const total = sumSeries(series);
-  const failed = sumSeries(series.filter((s) => s.label === "error" || s.label === "denied"));
-  const failedAt = new Map(failed.map((p) => [p.t, p.v]));
-  return total
-    .filter((p) => p.v > 0)
-    .map((p) => ({ t: p.t, v: (100 * (failedAt.get(p.t) ?? 0)) / p.v }));
-}
-
-export interface ActivityTotals {
-  calls: number;
-  errors: number;
-  denied: number;
-  // Percent of calls that failed or were denied; null without calls.
-  errorRate: number | null;
-}
-
-/** Totals over the window, from the per-tool figures. */
-export function activityTotals(tools: ToolActivity[]): ActivityTotals {
-  const calls = tools.reduce((n, t) => n + t.calls, 0);
-  const errors = tools.reduce((n, t) => n + t.errors, 0);
-  const denied = tools.reduce((n, t) => n + t.denied, 0);
-  return {
-    calls,
-    errors,
-    denied,
-    errorRate: calls > 0 ? (100 * (errors + denied)) / calls : null,
-  };
-}
-
-/** A count from Prometheus `increase()`: rounded, compact past 10,000. */
-export function formatCount(n: number): string {
-  const rounded = Math.round(n);
-  if (rounded >= 10_000) {
-    return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(
-      rounded,
-    );
-  }
-  return rounded.toLocaleString("en");
-}
-
-export function formatPercent(n: number | null): string {
-  if (n === null) return "–";
-  if (n === 0) return "0%";
-  return n < 1 ? `${n.toFixed(2)}%` : `${n.toFixed(1)}%`;
-}
-
-export function formatSeconds(s: number | null | undefined): string {
-  if (s === null || s === undefined) return "–";
-  if (s < 1) return `${Math.round(s * 1000)} ms`;
-  return `${s.toFixed(s < 10 ? 2 : 1)} s`;
-}
-
-export function formatRate(n: number): string {
-  return n < 10 ? n.toFixed(2) : n.toFixed(1);
-}
-
-/** An axis tick: a clean number without the unit the chart title names. */
-export function formatTick(n: number): string {
-  if (Number.isInteger(n)) return n.toLocaleString("en");
-  return n < 1 ? n.toFixed(2) : n.toFixed(1);
-}

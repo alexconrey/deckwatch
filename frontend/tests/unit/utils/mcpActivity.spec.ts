@@ -1,18 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { AuditEntry, LabeledSeries } from "@/types/api";
-import {
-  activityTotals,
-  auditTarget,
-  clientLabel,
-  errorRateSeries,
-  formatCount,
-  formatPercent,
-  formatSeconds,
-  outcomeMeta,
-  parseMcpDetail,
-  sumSeries,
-  windowStart,
-} from "@/utils/mcpActivity";
+import type { AuditEntry } from "@/types/api";
+import { auditTarget, clientLabel, outcomeMeta, parseMcpDetail, windowStart } from "@/utils/mcpActivity";
 
 function entry(overrides: Partial<AuditEntry> = {}): AuditEntry {
   return {
@@ -105,53 +93,5 @@ describe("row helpers", () => {
     const now = Date.parse("2026-11-24T12:00:00Z");
     expect(windowStart("1h", now)).toBe("2026-11-24T11:00:00.000Z");
     expect(windowStart("7d", now)).toBe("2026-11-17T12:00:00.000Z");
-  });
-});
-
-describe("series helpers", () => {
-  const series: LabeledSeries[] = [
-    { label: "ok", points: [{ t: 1, v: 8 }, { t: 2, v: 0 }, { t: 3, v: 9 }] },
-    { label: "error", points: [{ t: 1, v: 1 }, { t: 3, v: 0.5 }] },
-    { label: "denied", points: [{ t: 1, v: 1 }] },
-  ];
-
-  it("adds the outcomes up per point", () => {
-    expect(sumSeries(series)).toEqual([
-      { t: 1, v: 10 },
-      { t: 2, v: 0 },
-      { t: 3, v: 9.5 },
-    ]);
-  });
-
-  it("turns them into an error rate, leaving out points without calls", () => {
-    const rate = errorRateSeries(series);
-    expect(rate.map((p) => p.t)).toEqual([1, 3]);
-    expect(rate[0].v).toBeCloseTo(20);
-    expect(rate[1].v).toBeCloseTo(5.263, 2);
-  });
-
-  it("totals the tools", () => {
-    expect(activityTotals([])).toEqual({ calls: 0, errors: 0, denied: 0, errorRate: null });
-    const t = activityTotals([
-      { tool: "a", calls: 90, errors: 5, denied: 1, p95_seconds: null },
-      { tool: "b", calls: 10, errors: 0, denied: 4, p95_seconds: 0.2 },
-    ]);
-    expect(t).toEqual({ calls: 100, errors: 5, denied: 5, errorRate: 10 });
-  });
-});
-
-describe("formatting", () => {
-  it("formats counts, percentages and durations", () => {
-    expect(formatCount(41.97)).toBe("42");
-    expect(formatCount(1234)).toBe("1,234");
-    expect(formatCount(12_900)).toBe("12.9K");
-    expect(formatPercent(null)).toBe("–");
-    expect(formatPercent(0)).toBe("0%");
-    expect(formatPercent(0.5)).toBe("0.50%");
-    expect(formatPercent(12.345)).toBe("12.3%");
-    expect(formatSeconds(null)).toBe("–");
-    expect(formatSeconds(0.0421)).toBe("42 ms");
-    expect(formatSeconds(2.5)).toBe("2.50 s");
-    expect(formatSeconds(31)).toBe("31.0 s");
   });
 });
