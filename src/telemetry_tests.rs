@@ -441,12 +441,7 @@ fn attribute<'a>(
 /// The in-memory database, migrated, on a single connection: closing it then
 /// waits for every query a request ran (see `mcp_tool_call`).
 async fn test_db() -> sea_orm::DatabaseConnection {
-    use sea_orm_migration::MigratorTrait as _;
-    let mut options = sea_orm::ConnectOptions::new("sqlite::memory:");
-    options.max_connections(1).sqlx_logging(false);
-    let db = sea_orm::Database::connect(options).await.unwrap();
-    crate::migrations::Migrator::up(&db, None).await.unwrap();
-    db
+    crate::db::connect_single("sqlite::memory:").await.unwrap()
 }
 
 /// An AppState whose kube client points at nothing (127.0.0.1:1), with the
