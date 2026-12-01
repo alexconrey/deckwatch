@@ -119,7 +119,7 @@ pub async fn handle_mcp(
                 _ => Some(method_not_found(&request)),
             }),
             Route::Modern(meta) => {
-                let extensions = mcp_revision::extensions();
+                let extensions = mcp_revision::extensions(&state).await;
                 mcp_revision::serve(&state, &request, &meta, &ctx, &extensions).await
             }
             Route::Rejected(rejection) => Reply::rejected(&request, rejection),
@@ -217,36 +217,19 @@ pub(super) async fn server_instructions(state: &AppState) -> Option<String> {
     let tuning = loaded.mcp_tuning;
     let agent_feedback_enabled = loaded.agent_feedback_enabled;
 
-    let mut instructions_parts: Vec<String> = Vec::new();
-
+    // Clients cut long instructions (Claude Code keeps the first 2,048
+    // characters), so the fixed rules and the pointers to the skills come
+    // first, then the operator's global guidance, then the Kubernetes tool
+    // guidance, the plugin blocks and agent feedback. See
+    // `handlers::mcp_skills` for the text.
+    let mut instructions_parts: Vec<String> = vec![
+        super::mcp_skills::RULES.to_string(),
+        super::mcp_skills::SKILL_POINTERS.to_string(),
+    ];
     if let Some(global) = tuning.global.filter(|s| !s.is_empty()) {
         instructions_parts.push(global);
     }
-
-    // Fixed operational guidance — always injected, not admin-configurable.
-    // These are constants derived from platform architecture decisions, not
-    // per-environment preferences.
-    let fixed_guidance = [
-        "Before recommending CPU or memory limit increases for any deployment, \
-         always check actual resource utilization first using the get_metrics tool. \
-         Do not recommend increases based on deployment config alone.",
-        "When configuring GitOps (set_gitops), always use HTTPS repository URLs. \
-         Do not use SSH URLs (git@). HTTPS is required for credential-based auth \
-         in this environment.",
-        "Secrets are namespace-scoped. Do not reference or reuse secrets from other \
-         namespaces. If an application needs third-party API credentials, it must have \
-         its own secret in its own namespace.",
-        "When the AWS RDS plugin is enabled for an application, do not add IRSA annotations \
-         (eks.amazonaws.com/role-arn) to service accounts manually. The plugin manages \
-         service account creation and annotation automatically via provision_resource.",
-    ];
-    for guidance in &fixed_guidance {
-        instructions_parts.push(guidance.to_string());
-    }
-    // mcp-k8s's own guidance: prefer the typed tools, report a guardrail
-    // rejection instead of working around it, and use apply_manifest only on
-    // the user's explicit request.
-    instructions_parts.push(mcp_k8s::mcp::SERVER_INSTRUCTIONS.to_string());
+    instructions_parts.push(super::mcp_skills::KUBERNETES_TOOLS.to_string());
 
     // Inject per-plugin MCP tuning blocks from admin-saved values.
     {
@@ -350,7 +333,11 @@ pub(super) fn listed_tools(
     if agent_feedback_enabled {
         tools.push(agent_feedback_tool_definition());
     }
+    // Point the tools of common tasks at their skill.
     tools
+        .into_iter()
+        .map(super::mcp_skills::with_skill_hint)
+        .collect()
 }
 
 /// deckwatch's `apply_manifest`: mcp-k8s's, with YAML accepted too. It

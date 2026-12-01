@@ -158,10 +158,12 @@ async fn discover_example() {
     assert_complete(result);
     assert_cache(result, 60_000, "private");
     assert_eq!(result["supportedVersions"], json!([LATEST, "2025-11-25"]));
-    // The core capabilities, and an extensions object even without any.
+    // The core capabilities, resources, and the Skills extension.
     assert_eq!(
         result["capabilities"],
-        json!({"tools": {}, "prompts": {}, "extensions": {}})
+        json!({"tools": {}, "prompts": {}, "resources": {}, "extensions": {
+            "io.modelcontextprotocol/skills": {"directoryRead": true}
+        }})
     );
     // The same instructions as initialize.
     let (_, _, init) = post(
@@ -286,10 +288,6 @@ async fn removed_and_unknown_methods_are_method_not_found() {
         "resources/unsubscribe",
         "subscriptions/listen",
         "notifications/initialized",
-        // deckwatch doesn't declare resources.
-        "resources/list",
-        "resources/read",
-        "skills/list",
         "unknown/method",
     ] {
         let (status, resp) = post_modern(&state, json!(500), method, json!({})).await;
@@ -717,8 +715,9 @@ fn a_tool_error_result_counts_as_a_failed_request() {
 // --- 2025-11-25: unchanged --------------------------------------------------
 
 /// The `initialize` result, pinned: what deckwatch answered before
-/// 2026-07-28 support. No extensions, no `resources`, no 2026-07-28 fields,
-/// and a session.
+/// 2026-07-28 support, with the instructions that point at the skills. No
+/// extensions, no `resources` (skills are 2026-07-28 only), no 2026-07-28
+/// fields, and a session.
 #[tokio::test]
 async fn initialize_is_unchanged() {
     let (_dir, state) = state().await;
@@ -747,20 +746,12 @@ async fn initialize_is_unchanged() {
         headers[axum::http::header::CONTENT_TYPE],
         "application/json"
     );
+    // The steering instructions (rules, skill pointers, Kubernetes tool
+    // guidance), the same as server/discover's.
     let instructions = [
-        "Before recommending CPU or memory limit increases for any deployment, \
-         always check actual resource utilization first using the get_metrics tool. \
-         Do not recommend increases based on deployment config alone.",
-        "When configuring GitOps (set_gitops), always use HTTPS repository URLs. \
-         Do not use SSH URLs (git@). HTTPS is required for credential-based auth \
-         in this environment.",
-        "Secrets are namespace-scoped. Do not reference or reuse secrets from other \
-         namespaces. If an application needs third-party API credentials, it must have \
-         its own secret in its own namespace.",
-        "When the AWS RDS plugin is enabled for an application, do not add IRSA annotations \
-         (eks.amazonaws.com/role-arn) to service accounts manually. The plugin manages \
-         service account creation and annotation automatically via provision_resource.",
-        mcp_k8s::mcp::SERVER_INSTRUCTIONS,
+        crate::handlers::mcp_skills::RULES,
+        crate::handlers::mcp_skills::SKILL_POINTERS,
+        crate::handlers::mcp_skills::KUBERNETES_TOOLS,
     ]
     .join("\n\n");
     assert_eq!(

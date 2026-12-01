@@ -26,6 +26,7 @@ pub mod mcp_audit;
 pub mod mcp_guardrails;
 pub mod mcp_revision;
 pub mod mcp_schema;
+pub mod mcp_skills;
 pub mod mcp_telemetry;
 pub mod monitoring;
 pub mod namespaces;

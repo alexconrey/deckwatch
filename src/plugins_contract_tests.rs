@@ -22,7 +22,6 @@
 use std::collections::HashMap;
 
 use deckwatch_plugin_sdk as sdk;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -42,12 +41,13 @@ fn written<T: Serialize>(value: &T) -> String {
 
 /// What the call funnel reads from a plugin's raw output: the result and the
 /// events, written back as JSON values so the defaults filled in show.
-fn read<T: DeserializeOwned + Serialize>(raw: &str) -> (Value, Value) {
+fn read<T: PluginOutput + Serialize>(raw: &str) -> (Value, Value) {
     let parsed = match parse_output::<T>(raw) {
         Ok(parsed) => parsed,
         Err(e) => panic!("{raw}: {e}"),
     };
     assert!(parsed.bad_events.is_empty(), "{:?}", parsed.bad_events);
+    assert!(parsed.bad_skills.is_empty(), "{:?}", parsed.bad_skills);
     (
         serde_json::to_value(parsed.result).unwrap(),
         serde_json::to_value(parsed.events).unwrap(),
@@ -55,7 +55,7 @@ fn read<T: DeserializeOwned + Serialize>(raw: &str) -> (Value, Value) {
 }
 
 /// The message the call funnel reports for output it can't read.
-fn refused<T: DeserializeOwned>(raw: &str) -> String {
+fn refused<T: PluginOutput>(raw: &str) -> String {
     match parse_output::<T>(raw) {
         Ok(_) => panic!("{raw} was accepted"),
         Err(e) => e,
