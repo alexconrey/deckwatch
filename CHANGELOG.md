@@ -158,7 +158,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 - **Plugins can ask deckwatch for ServiceAccounts from `provision()`.** A
   plugin's provision result can list `wants_service_accounts` (plugin SDK
-  0.11.0), and deckwatch creates each one, or sets the IRSA annotation on an
+  0.10.2), and deckwatch creates each one, or sets the IRSA annotation on an
   existing one, in the application's namespace, before it applies the
   plugin's other objects. Plugins no longer need to emit raw ServiceAccount
   objects, so ServiceAccounts stay managed by deckwatch. This works on

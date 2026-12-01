@@ -513,7 +513,7 @@ pub struct ResourceProvisionResult {
     /// managed by deckwatch, not by plugins. Old plugins don't send it.
     ///
     /// Mirrors `deckwatch_plugin_sdk::ResourceProvisionResult::wants_service_accounts`
-    /// (SDK 0.11.0).
+    /// (SDK 0.10.2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wants_service_accounts: Vec<WantsServiceAccount>,
     #[serde(default)]

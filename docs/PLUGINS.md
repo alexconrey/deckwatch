@@ -34,7 +34,7 @@ Deckwatch supports external plugins — compiled WASM binaries hosted in Git rep
 | Kubernetes resource creation | Shipped | CRDs, ExternalSecrets, CronJobs, etc. via server-side apply |
 | Kubernetes object deletion on deprovision | Shipped (SDK v0.10.0) | `deprovision()` returns `delete_kubernetes_resources`; deckwatch deletes ServiceAccounts and Jobs in the application's namespace. See [Deleting Kubernetes objects on deprovision](#deleting-kubernetes-objects-on-deprovision) |
 | ServiceAccount binding | Shipped (SDK v0.3.0) | Plugin declares `service_account_name`; deckwatch sets it on the pod template |
-| ServiceAccounts created by deckwatch | Shipped (SDK v0.11.0 for `provision()`) | Plugins ask with `wants_service_account` (`apply()`) or `wants_service_accounts` (`provision()`); deckwatch creates or patches them. See [Creating ServiceAccounts](#creating-serviceaccounts) |
+| ServiceAccounts created by deckwatch | Shipped (SDK v0.10.2 for `provision()`) | Plugins ask with `wants_service_account` (`apply()`) or `wants_service_accounts` (`provision()`); deckwatch creates or patches them. See [Creating ServiceAccounts](#creating-serviceaccounts) |
 | Plugin dependency resolution | Shipped (SDK v0.4.0) | `metadata()` export, `provides`/`depends_on`, topological sort, output threading |
 | Plugin networking (`allowed_hosts`) | Shipped | Controls which URLs the plugin can reach via extism HTTP host function |
 | Plugin config injection (`config` + `inherit_env_keys`) | Shipped | Static config map + live env var passthrough for rotated credentials |
@@ -303,7 +303,7 @@ These annotations are how deckwatch knows what to clean up if a plugin is disabl
 ServiceAccounts are managed by deckwatch, not by plugins. A plugin that needs one (for example to bind an IAM role through IRSA) asks for it, and deckwatch creates it, or patches the IRSA annotation onto an existing one:
 
 - **`apply()`** returns `wants_service_account` (one): the ServiceAccount the Deployment's pods run as. deckwatch also binds the pods to it, unless the Deployment already uses another non-default ServiceAccount, which it never replaces (it reports a `plugin.policy_rejected` warning instead).
-- **`provision()`** returns `wants_service_accounts` (SDK v0.11.0), one per pod identity the resource needs, such as the application's IRSA account and a bootstrap Job's. Each pod still runs as one ServiceAccount. No pod is bound to them here: the application's pods get theirs from `apply()`, and a Job names its own.
+- **`provision()`** returns `wants_service_accounts` (SDK v0.10.2), one per pod identity the resource needs, such as the application's IRSA account and a bootstrap Job's. Each pod still runs as one ServiceAccount. No pod is bound to them here: the application's pods get theirs from `apply()`, and a Job names its own.
 
 ```json
 {
