@@ -74,6 +74,11 @@ pub struct CreateDeploymentRequest {
     pub env: Option<Vec<EnvVarInput>>,
     pub env_from: Option<Vec<EnvFromInput>>,
     pub labels: Option<BTreeMap<String, String>>,
+    /// The Deployment's own annotations (`metadata.annotations`), which
+    /// plugins read to decide whether to act. They are set before the
+    /// plugins run, so an opt-in annotation takes effect in this create.
+    /// Deckwatch's bookkeeping annotations are refused (`new_annotations`).
+    pub annotations: Option<BTreeMap<String, String>>,
     pub command: Option<Vec<String>>,
     pub args: Option<Vec<String>>,
     pub resource_limits: Option<ResourceSpec>,
@@ -98,10 +103,18 @@ pub struct UpdateDeploymentRequest {
     pub liveness_probe: Option<ProbeInput>,
     pub readiness_probe: Option<ProbeInput>,
     pub startup_probe: Option<ProbeInput>,
+    /// Changes to the Deployment's own annotations (`metadata.annotations`),
+    /// which plugins read: a key with a value is added or replaced, a key
+    /// with `null` is removed, and keys left out are kept
+    /// (`merge_annotations`). Applied before the plugins run, in the same
+    /// write. Not the pod template's: that's `pod_annotations`.
+    pub annotations: Option<BTreeMap<String, Option<String>>>,
     /// Pod template labels. `Some(map)` replaces the full label set;
     /// `None` leaves existing labels untouched. Send `Some({})` to clear.
     pub pod_labels: Option<BTreeMap<String, String>>,
-    /// Pod template annotations. Same semantics as `pod_labels`.
+    /// Pod template annotations (`spec.template.metadata.annotations`), not
+    /// the Deployment's own (`annotations`), so plugins don't read them.
+    /// Same semantics as `pod_labels`.
     pub pod_annotations: Option<BTreeMap<String, String>>,
     /// Simple key=value node selector. `Some(map)` replaces; `None` = no-op;
     /// `Some({})` clears the node selector entirely.
@@ -322,6 +335,7 @@ pub async fn create(
     if req.image.is_empty() {
         return Err(AppError::BadRequest("image is required".to_string()));
     }
+    let annotations = new_annotations(req.annotations)?;
 
     let api = state.deployments_api(&ns)?;
 
@@ -386,11 +400,13 @@ pub async fn create(
         ..Default::default()
     };
 
+    // The plugins read the annotations, so they're set before the plugins run.
     let mut deployment = Deployment {
         metadata: ObjectMeta {
             name: Some(req.name.clone()),
             namespace: Some(ns.clone()),
             labels: Some(labels.clone()),
+            annotations,
             ..Default::default()
         },
         spec: Some(DeploymentSpec {
@@ -536,6 +552,11 @@ pub async fn update(
     let existing = existing?;
 
     let mut dep = existing.clone();
+
+    // The Deployment's own annotations, which the plugins below read.
+    if let Some(changes) = req.annotations {
+        merge_annotations(&mut dep, changes)?;
+    }
 
     // Only overwrite container.ports when the caller explicitly said something
     // about ports — otherwise we'd wipe out ports set through the YAML editor.
@@ -691,6 +712,106 @@ pub async fn update(
         },
         plugin_events,
     }))
+}
+
+/// Prefixes of the annotations the plugin step ([`run_plugins`]) writes on a
+/// Deployment, followed by a plugin's name, to record what that plugin's
+/// `apply()` added: its env vars, its sidecars and its ServiceAccount.
+const BOOKKEEPING_ANNOTATION_PREFIXES: [&str; 3] = [
+    crate::plugins::PLUGIN_ENV_ANNOTATION_PREFIX,
+    crate::plugins::PLUGIN_SIDECAR_ANNOTATION_PREFIX,
+    crate::plugins::PLUGIN_SA_ANNOTATION_PREFIX,
+];
+
+/// Annotations deckwatch's reconcilers write on the workloads they patch, and
+/// read back to know what they may remove.
+const BOOKKEEPING_ANNOTATIONS: [&str; 2] = [
+    // The database whose plugin reconciler applied an application's
+    // provisioned resources: the sweep releases fields only from workloads
+    // that carry its own database's id.
+    crate::watcher::PLUGIN_FIELDS_OWNER_ANNOTATION,
+    // What OpenTelemetry injection set, which is what turning it off removes.
+    crate::otel_inject::RECORD_ANNOTATION,
+];
+
+/// Whether `key` is an annotation deckwatch writes on Deployments to keep
+/// track of what it did. Plugins' own keys never are, even under the same
+/// domains (`deckwatch.io/otel`, `example.deckwatch.io/enabled`).
+fn is_bookkeeping_annotation(key: &str) -> bool {
+    BOOKKEEPING_ANNOTATION_PREFIXES
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+        || BOOKKEEPING_ANNOTATIONS.contains(&key)
+}
+
+/// Refuse (400) a request that would change any of `keys` that is one of
+/// deckwatch's bookkeeping annotations, naming them all.
+fn refuse_bookkeeping<'a>(keys: impl IntoIterator<Item = &'a str>) -> Result<(), AppError> {
+    let refused: Vec<&str> = keys
+        .into_iter()
+        .filter(|key| is_bookkeeping_annotation(key))
+        .collect();
+    let message = match refused.as_slice() {
+        [] => return Ok(()),
+        [key] => format!(
+            "annotation {key} is deckwatch's own bookkeeping (it records what plugins and \
+             deckwatch's reconcilers changed) and can't be changed here; leave it out of \
+             `annotations`"
+        ),
+        keys => format!(
+            "annotations {} are deckwatch's own bookkeeping (they record what plugins and \
+             deckwatch's reconcilers changed) and can't be changed here; leave them out of \
+             `annotations`",
+            keys.join(", ")
+        ),
+    };
+    Err(AppError::BadRequest(message))
+}
+
+/// A new Deployment's annotations, from a create's `annotations` (`None` for
+/// none). Deckwatch's bookkeeping annotations are refused (400).
+pub(crate) fn new_annotations(
+    annotations: Option<BTreeMap<String, String>>,
+) -> Result<Option<BTreeMap<String, String>>, AppError> {
+    let annotations = annotations.unwrap_or_default();
+    refuse_bookkeeping(annotations.keys().map(String::as_str))?;
+    Ok((!annotations.is_empty()).then_some(annotations))
+}
+
+/// Merge an update's `annotations` into the Deployment's own: a key with a
+/// value is added or replaced, a key with `None` (JSON `null`) is removed,
+/// and the keys `changes` leaves out are kept. A change to one of deckwatch's
+/// bookkeeping annotations is refused (400), and nothing is changed; naming
+/// one with the value it already has isn't a change, so a client can send
+/// back the annotations it read.
+pub(crate) fn merge_annotations(
+    deployment: &mut Deployment,
+    changes: BTreeMap<String, Option<String>>,
+) -> Result<(), AppError> {
+    let current = deployment.metadata.annotations.as_ref();
+    refuse_bookkeeping(
+        changes
+            .iter()
+            .filter(|(key, value)| current.and_then(|a| a.get(*key)) != value.as_ref())
+            .map(|(key, _)| key.as_str()),
+    )?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let annotations = deployment
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new);
+    for (key, value) in changes {
+        match value {
+            Some(value) => annotations.insert(key, value),
+            None => annotations.remove(&key),
+        };
+    }
+    if annotations.is_empty() {
+        deployment.metadata.annotations = None;
+    }
+    Ok(())
 }
 
 /// What the plugin step did to a Deployment that is about to be written:

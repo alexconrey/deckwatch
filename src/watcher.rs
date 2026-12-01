@@ -1850,7 +1850,7 @@ const APP_LABEL: &str = "deckwatch.io/application";
 /// (it may be new, reset, restored, or another deckwatch's), so the sweep
 /// releases fields only from workloads this database's reconciler patched.
 /// Not under `deckwatch.io/`, whose annotations GitOps clean-up removes.
-const PLUGIN_FIELDS_OWNER_ANNOTATION: &str = "plugins.deckwatch.io/fields-owner";
+pub(crate) const PLUGIN_FIELDS_OWNER_ANNOTATION: &str = "plugins.deckwatch.io/fields-owner";
 
 /// Settings-table key of this database's [`PLUGIN_FIELDS_OWNER_ANNOTATION`]
 /// value.

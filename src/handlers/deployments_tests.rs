@@ -1,5 +1,5 @@
 // Unit tests for the pure helpers in src/handlers/deployments.rs
-// (build_probe, build_resources, resolve_ports).
+// (build_probe, build_resources, resolve_ports, the annotation helpers).
 
 use super::*;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -239,4 +239,148 @@ fn resolve_ports_udp_protocol_is_upper_cased() {
     }];
     let ports = resolve_ports(None, Some(list)).expect("some ports");
     assert_eq!(ports[0].protocol.as_deref(), Some("UDP"));
+}
+
+// ---- annotations ----
+
+/// What deckwatch writes on Deployments to keep track of what it did, and
+/// nothing else: the opt-in keys of the deckwatch-plugin-* plugins share
+/// deckwatch's domains (`deckwatch.io/`, `<plugin>.deckwatch.io/`).
+#[test]
+fn bookkeeping_annotations_are_deckwatchs_own_records_only() {
+    for key in [
+        "deckwatch.plugin-env/vault",
+        "deckwatch.plugin-sidecar/vault",
+        "deckwatch.plugin-sa/vault",
+        "plugins.deckwatch.io/fields-owner",
+        "observability.deckwatch.io/otel-env",
+    ] {
+        assert!(is_bookkeeping_annotation(key), "{key}");
+    }
+    for key in [
+        "deckwatch.io/otel",
+        "deckwatch.io/otel-application",
+        "deckwatch.io/auto-rollback",
+        "example.deckwatch.io/enabled",
+        "aws.deckwatch.io/enabled",
+        "s3.deckwatch.io/enabled",
+        "rds.deckwatch.io/enabled",
+        "sqs.deckwatch.io/enabled",
+        "plugins.deckwatch.io/other",
+        "observability.deckwatch.io/other",
+        "deckwatch.plugin-envy",
+        "kubectl.kubernetes.io/restartedAt",
+    ] {
+        assert!(!is_bookkeeping_annotation(key), "{key}");
+    }
+}
+
+fn annotated(annotations: &[(&str, &str)]) -> Deployment {
+    Deployment {
+        metadata: ObjectMeta {
+            annotations: (!annotations.is_empty()).then(|| {
+                annotations
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn changes(changes: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
+    changes
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+        .collect()
+}
+
+#[test]
+fn merge_annotations_adds_replaces_removes_and_keeps() {
+    let mut dep = annotated(&[("keep", "1"), ("replace", "old"), ("remove", "x")]);
+    merge_annotations(
+        &mut dep,
+        changes(&[
+            ("add", Some("new")),
+            ("replace", Some("new")),
+            ("remove", None),
+            ("absent", None),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        dep.metadata.annotations,
+        annotated(&[("add", "new"), ("keep", "1"), ("replace", "new")])
+            .metadata
+            .annotations
+    );
+
+    // Removing the last one leaves no annotations at all.
+    merge_annotations(
+        &mut dep,
+        changes(&[("add", None), ("keep", None), ("replace", None)]),
+    )
+    .unwrap();
+    assert_eq!(dep.metadata.annotations, None);
+
+    // No changes change nothing.
+    let mut dep = annotated(&[]);
+    merge_annotations(&mut dep, changes(&[])).unwrap();
+    merge_annotations(&mut dep, changes(&[("absent", None)])).unwrap();
+    assert_eq!(dep.metadata.annotations, None);
+}
+
+#[test]
+fn merge_annotations_refuses_changes_to_bookkeeping_only() {
+    let before = annotated(&[("deckwatch.plugin-sa/vault", "web-identity")]);
+    for refused in [
+        changes(&[("deckwatch.plugin-sa/vault", Some("admin"))]),
+        changes(&[("deckwatch.plugin-sa/vault", None)]),
+        changes(&[("deckwatch.plugin-sa/other", Some("admin"))]),
+    ] {
+        let mut dep = before.clone();
+        let err = merge_annotations(&mut dep, refused).unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)), "{err}");
+        assert_eq!(dep, before, "nothing changed");
+    }
+
+    // The value it has, or removing one it doesn't have, is no change.
+    let mut dep = before.clone();
+    merge_annotations(
+        &mut dep,
+        changes(&[
+            ("deckwatch.plugin-sa/vault", Some("web-identity")),
+            ("deckwatch.plugin-env/vault", None),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(dep, before);
+}
+
+#[test]
+fn new_annotations_refuses_bookkeeping_and_drops_an_empty_map() {
+    assert_eq!(new_annotations(None).unwrap(), None);
+    assert_eq!(new_annotations(Some(BTreeMap::new())).unwrap(), None);
+    let opt_in = BTreeMap::from([("deckwatch.io/otel".to_string(), "enabled".to_string())]);
+    assert_eq!(new_annotations(Some(opt_in.clone())).unwrap(), Some(opt_in));
+    let err = new_annotations(Some(BTreeMap::from([
+        (
+            "observability.deckwatch.io/otel-env".to_string(),
+            "{}".to_string(),
+        ),
+        (
+            "plugins.deckwatch.io/fields-owner".to_string(),
+            "db".to_string(),
+        ),
+    ])))
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Invalid request: annotations observability.deckwatch.io/otel-env, \
+         plugins.deckwatch.io/fields-owner are deckwatch's own bookkeeping (they record what \
+         plugins and deckwatch's reconcilers changed) and can't be changed here; leave them out \
+         of `annotations`"
+    );
 }

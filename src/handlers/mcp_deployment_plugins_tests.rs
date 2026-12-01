@@ -1010,6 +1010,313 @@ async fn a_plugin_service_account_gets_its_token_on_create() {
 }
 
 // ---------------------------------------------------------------------------
+// The Deployment's own annotations
+// ---------------------------------------------------------------------------
+
+/// The annotation [`opt_in_vault`] acts on.
+const OPT_IN: &str = "vault.example.com/inject";
+
+/// [`vault`] as real plugins behave: it acts only on a Deployment whose
+/// annotations have [`OPT_IN`] set to `"true"`, and returns nothing for the
+/// others.
+fn opt_in_vault() -> LoadedPlugin {
+    FixturePlugin::new()
+        .export(
+            "apply",
+            Behavior::output_if_annotated(OPT_IN, "true", EVERYTHING),
+        )
+        .loaded("vault")
+}
+
+/// [`plugin_effects`] of a Deployment no plugin changed.
+fn no_effects() -> Value {
+    json!({
+        "annotations": {},
+        "env": [],
+        "volume_mounts": null,
+        "sidecars": [],
+        "init_containers": null,
+        "volumes": null,
+        "service_account": null,
+    })
+}
+
+async fn rest_create(
+    state: &AppState,
+    body: Value,
+) -> Result<deployments::DeploymentWriteResponse, crate::error::AppError> {
+    let req: deployments::CreateDeploymentRequest = serde_json::from_value(body).unwrap();
+    let (_, Json(response)) = deployments::create(
+        State(state.clone()),
+        axum::extract::Path("shop".into()),
+        Json(req),
+    )
+    .await?;
+    Ok(response)
+}
+
+async fn rest_update(
+    state: &AppState,
+    body: Value,
+) -> Result<deployments::DeploymentWriteResponse, crate::error::AppError> {
+    let req: deployments::UpdateDeploymentRequest = serde_json::from_value(body).unwrap();
+    let Json(response) = deployments::update(
+        State(state.clone()),
+        axum::extract::Path(("shop".into(), "web".into())),
+        Json(req),
+    )
+    .await?;
+    Ok(response)
+}
+
+/// A REST create with the opt-in annotation in `annotations` gets the
+/// plugin's changes in that create: one write, with the annotations and
+/// everything the plugin adds, then the plugin's objects. Without it, the
+/// plugin leaves the Deployment alone.
+#[tokio::test]
+async fn a_rest_create_with_an_opt_in_annotation_runs_the_plugin_in_that_create() {
+    let create = |annotations: Option<Value>| {
+        let mut body = json!({
+            "name": "web",
+            "image": "nginx:1.27",
+            "labels": { "deckwatch.io/application": "shop" },
+        });
+        if let Some(annotations) = annotations {
+            body["annotations"] = annotations;
+        }
+        body
+    };
+
+    // Without the annotation.
+    let cluster = Cluster::default();
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(
+        dir.path(),
+        vec![opt_in_vault()],
+        Some(cluster.kube().client()),
+    )
+    .await;
+    let response = rest_create(&state, create(None)).await.unwrap();
+    assert!(response.plugin_events.is_empty());
+    let stored = cluster.stored();
+    assert_eq!(plugin_effects(&stored), no_effects());
+    assert!(stored["metadata"].get("annotations").is_none(), "{stored}");
+
+    // With it.
+    let cluster = Cluster::default();
+    let kube = cluster.kube();
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path(), vec![opt_in_vault()], Some(kube.client())).await;
+    crate::plugin_status::spawn_worker(&state);
+    let annotations = json!({ OPT_IN: "true", "team": "shop" });
+    let response = rest_create(&state, create(Some(annotations)))
+        .await
+        .unwrap();
+    assert_eq!(response.plugin_events.len(), 1, "the plugin's warning");
+    assert_eq!(response.deployment.detail.annotations[OPT_IN], "true");
+
+    assert_eq!(
+        sent(&kube, "POST", DEPLOYMENTS, false).len(),
+        1,
+        "one write"
+    );
+    let stored = cluster.stored();
+    assert_eq!(plugin_effects(&stored), expected_effects());
+    assert_eq!(stored["metadata"]["annotations"][OPT_IN], "true");
+    assert_eq!(stored["metadata"]["annotations"]["team"], "shop");
+    // The Deployment's own annotations, not the pod template's.
+    assert!(
+        stored["spec"]["template"]["metadata"]
+            .get("annotations")
+            .is_none(),
+        "{stored}"
+    );
+    assert_followups(&followups(&kube).await);
+}
+
+/// A REST update of only `annotations` that adds the opt-in gets the
+/// plugin's changes in that same write. The Deployment's other annotations,
+/// and the rest of it, are kept.
+#[tokio::test]
+async fn a_rest_update_that_adds_the_opt_in_annotation_runs_the_plugin_in_that_write() {
+    let mut before = web();
+    before["metadata"]["annotations"] = json!({
+        "team": "shop",
+        "deployment.kubernetes.io/revision": "3",
+    });
+    let cluster = Cluster::with(before.clone());
+    let kube = cluster.kube();
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path(), vec![opt_in_vault()], Some(kube.client())).await;
+    crate::plugin_status::spawn_worker(&state);
+
+    let response = rest_update(&state, json!({ "annotations": { OPT_IN: "true" } }))
+        .await
+        .unwrap();
+    assert_eq!(response.plugin_events.len(), 1, "the plugin's warning");
+
+    assert_eq!(sent(&kube, "PUT", WEB, false).len(), 1, "one write");
+    let stored = cluster.stored();
+    assert_eq!(plugin_effects(&stored), expected_effects());
+    let annotations = &stored["metadata"]["annotations"];
+    assert_eq!(annotations[OPT_IN], "true");
+    assert_eq!(annotations["team"], "shop");
+    assert_eq!(annotations["deployment.kubernetes.io/revision"], "3");
+    let container = &stored["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(container["image"], "nginx:1.27");
+    assert_eq!(stored["spec"]["replicas"], 1);
+    assert_eq!(
+        stored["spec"]["template"]["metadata"],
+        before["spec"]["template"]["metadata"]
+    );
+    assert_followups(&followups(&kube).await);
+}
+
+/// `null` removes an annotation, a value replaces one, and the annotations
+/// left out are kept. The plugins see the result: removing the opt-in means
+/// the plugin no longer acts.
+#[tokio::test]
+async fn a_rest_update_removes_annotations_set_to_null() {
+    let annotated = |annotations: Value| {
+        let mut deployment = web();
+        deployment["metadata"]["annotations"] = annotations;
+        deployment
+    };
+
+    let cluster = Cluster::with(annotated(json!({
+        OPT_IN: "true",
+        "team": "shop",
+        "obsolete": "1",
+    })));
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(
+        dir.path(),
+        vec![opt_in_vault()],
+        Some(cluster.kube().client()),
+    )
+    .await;
+    let changes = json!({ "annotations": {
+        "obsolete": null,
+        "team": "payments",
+        "never-there": null,
+    } });
+    rest_update(&state, changes).await.unwrap();
+    let stored = cluster.stored();
+    assert_eq!(
+        stored["metadata"]["annotations"],
+        json!({
+            OPT_IN: "true",
+            "team": "payments",
+            "deckwatch.plugin-env/vault": "FROM_PLUGIN",
+            "deckwatch.plugin-sidecar/vault": "agent",
+            "deckwatch.plugin-sa/vault": "web-identity",
+        })
+    );
+
+    // Removing the opt-in, before the plugins run.
+    let cluster = Cluster::with(annotated(json!({ OPT_IN: "true" })));
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(
+        dir.path(),
+        vec![opt_in_vault()],
+        Some(cluster.kube().client()),
+    )
+    .await;
+    let response = rest_update(&state, json!({ "annotations": { OPT_IN: null } }))
+        .await
+        .unwrap();
+    assert!(response.plugin_events.is_empty());
+    let stored = cluster.stored();
+    assert_eq!(plugin_effects(&stored), no_effects());
+    assert!(stored["metadata"].get("annotations").is_none(), "{stored}");
+}
+
+/// The annotations deckwatch writes itself to keep track of what plugins
+/// and its reconcilers changed can't be set, replaced or removed through
+/// `annotations`: 400, naming them, before any plugin runs or anything is
+/// written. Sending one with the value it has is no change, and plugins'
+/// own keys under deckwatch's domains are fine.
+#[tokio::test]
+async fn bookkeeping_annotations_are_refused() {
+    let mut before = web();
+    before["metadata"]["annotations"] = json!({
+        "deckwatch.plugin-env/vault": "FROM_PLUGIN",
+        "plugins.deckwatch.io/fields-owner": "db-1",
+    });
+    let cluster = Cluster::with(before.clone());
+    let kube = cluster.kube();
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path(), vec![opt_in_vault()], Some(kube.client())).await;
+
+    let refused = |result: Result<deployments::DeploymentWriteResponse, crate::error::AppError>| {
+        let error = result.err().expect("refused");
+        let message = error.to_string();
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        message
+    };
+
+    let message = refused(
+        rest_create(
+            &state,
+            json!({
+                "name": "api",
+                "image": "nginx:1.27",
+                "annotations": { OPT_IN: "true", "deckwatch.plugin-sa/vault": "admin" },
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        message,
+        "Invalid request: annotation deckwatch.plugin-sa/vault is deckwatch's own bookkeeping \
+         (it records what plugins and deckwatch's reconcilers changed) and can't be changed \
+         here; leave it out of `annotations`"
+    );
+
+    for (changes, keys) in [
+        (
+            json!({ "plugins.deckwatch.io/fields-owner": "db-2" }),
+            "annotation plugins.deckwatch.io/fields-owner is",
+        ),
+        (
+            json!({ "deckwatch.plugin-env/vault": null }),
+            "annotation deckwatch.plugin-env/vault is",
+        ),
+        (
+            json!({
+                OPT_IN: "true",
+                "deckwatch.plugin-sidecar/vault": "agent",
+                "observability.deckwatch.io/otel-env": "{}",
+            }),
+            "annotations deckwatch.plugin-sidecar/vault, observability.deckwatch.io/otel-env are",
+        ),
+    ] {
+        let message = refused(rest_update(&state, json!({ "annotations": changes })).await);
+        assert!(message.contains(keys), "{message}");
+    }
+
+    // Nothing was written, and no plugin ran.
+    assert!(sent(&kube, "POST", DEPLOYMENTS, false).is_empty());
+    assert!(sent(&kube, "PUT", WEB, false).is_empty());
+    assert_eq!(cluster.stored(), before);
+
+    // A bookkeeping annotation with the value it has, and plugins' opt-in
+    // keys, including under `deckwatch.io/` and `*.deckwatch.io/`.
+    let mut unchanged = before["metadata"]["annotations"].clone();
+    unchanged["deckwatch.io/otel"] = json!("enabled");
+    unchanged["example.deckwatch.io/enabled"] = json!("true");
+    unchanged["rds.deckwatch.io/enabled"] = json!("true");
+    rest_update(&state, json!({ "annotations": unchanged }))
+        .await
+        .unwrap();
+    let stored = cluster.stored();
+    assert_eq!(stored["metadata"]["annotations"], unchanged);
+}
+
+// ---------------------------------------------------------------------------
 // The tool definition
 // ---------------------------------------------------------------------------
 

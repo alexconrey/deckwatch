@@ -448,6 +448,7 @@ fn build_deployment_from_request_minimal() {
         env: None,
         env_from: None,
         labels: None,
+        annotations: None,
         command: None,
         args: None,
         resource_limits: None,
@@ -487,6 +488,7 @@ fn build_deployment_from_request_rejects_empty_name() {
         env: None,
         env_from: None,
         labels: None,
+        annotations: None,
         command: None,
         args: None,
         resource_limits: None,
@@ -510,6 +512,7 @@ fn build_deployment_from_request_rejects_empty_image() {
         env: None,
         env_from: None,
         labels: None,
+        annotations: None,
         command: None,
         args: None,
         resource_limits: None,
@@ -533,6 +536,7 @@ fn build_deployment_from_request_sets_replicas() {
         env: None,
         env_from: None,
         labels: None,
+        annotations: None,
         command: None,
         args: None,
         resource_limits: None,
@@ -565,6 +569,7 @@ fn build_deployment_from_request_sets_env() {
         ]),
         env_from: None,
         labels: None,
+        annotations: None,
         command: None,
         args: None,
         resource_limits: None,
@@ -592,6 +597,7 @@ fn build_deployment_from_request_sets_port() {
         env: None,
         env_from: None,
         labels: None,
+        annotations: None,
         command: None,
         args: None,
         resource_limits: None,
@@ -616,6 +622,108 @@ fn minimal_deployment(name: &str) -> Deployment {
             namespace: Some("default".to_string()),
             ..Default::default()
         },
+        ..Default::default()
+    }
+}
+
+// ---- build_deployment_from_request / apply_update: annotations ----
+
+#[test]
+fn build_deployment_from_request_sets_the_deployments_own_annotations() {
+    let req: CreateDeploymentRequest = serde_json::from_value(serde_json::json!({
+        "name": "app",
+        "image": "app:v1",
+        "annotations": { "example.deckwatch.io/enabled": "true" },
+    }))
+    .unwrap();
+    let dep = build_deployment_from_request("ns", &req).unwrap();
+    assert_eq!(
+        dep.metadata.annotations.unwrap()["example.deckwatch.io/enabled"],
+        "true"
+    );
+    assert!(dep
+        .spec
+        .unwrap()
+        .template
+        .metadata
+        .unwrap()
+        .annotations
+        .is_none());
+
+    let req: CreateDeploymentRequest = serde_json::from_value(serde_json::json!({
+        "name": "app",
+        "image": "app:v1",
+        "annotations": { "deckwatch.plugin-sa/vault": "admin" },
+    }))
+    .unwrap();
+    assert!(matches!(
+        build_deployment_from_request("ns", &req),
+        Err(AppError::BadRequest(_))
+    ));
+}
+
+/// The dry run of an update models the save: the annotations merged, and a
+/// bookkeeping annotation refused.
+#[test]
+fn apply_update_merges_annotations() {
+    let mut live = deployment_with_resources();
+    live.metadata.annotations = Some(BTreeMap::from([
+        ("team".to_string(), "shop".to_string()),
+        ("obsolete".to_string(), "1".to_string()),
+    ]));
+
+    let req: UpdateDeploymentRequest = serde_json::from_value(serde_json::json!({
+        "annotations": { "example.deckwatch.io/enabled": "true", "obsolete": null },
+    }))
+    .unwrap();
+    let candidate = apply_update(live.clone(), req).unwrap();
+    assert_eq!(
+        candidate.metadata.annotations,
+        Some(BTreeMap::from([
+            (
+                "example.deckwatch.io/enabled".to_string(),
+                "true".to_string()
+            ),
+            ("team".to_string(), "shop".to_string()),
+        ]))
+    );
+
+    let req: UpdateDeploymentRequest = serde_json::from_value(serde_json::json!({
+        "annotations": { "plugins.deckwatch.io/fields-owner": "db" },
+    }))
+    .unwrap();
+    assert!(matches!(
+        apply_update(live, req),
+        Err(AppError::BadRequest(_))
+    ));
+}
+
+/// `minimal_deployment` with one container, which requests 100m of CPU.
+fn deployment_with_resources() -> Deployment {
+    let mut dep = minimal_deployment("app");
+    dep.spec = Some(k8s_openapi::api::apps::v1::DeploymentSpec {
+        template: PodTemplateSpec {
+            spec: Some(PodSpec {
+                containers: vec![Container {
+                    name: "app".to_string(),
+                    resources: Some(cpu_request("100m")),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    dep
+}
+
+fn cpu_request(cpu: &str) -> k8s_openapi::api::core::v1::ResourceRequirements {
+    k8s_openapi::api::core::v1::ResourceRequirements {
+        requests: Some(BTreeMap::from([(
+            "cpu".to_string(),
+            k8s_openapi::apimachinery::pkg::api::resource::Quantity(cpu.to_string()),
+        )])),
         ..Default::default()
     }
 }

@@ -55,8 +55,16 @@ pub use deckwatch_plugin_sdk::{
 
 // ── Annotation key prefixes ───────────────────────────────────────────────────
 
-const PLUGIN_ENV_ANNOTATION_PREFIX: &str = "deckwatch.plugin-env/";
-const PLUGIN_SIDECAR_ANNOTATION_PREFIX: &str = "deckwatch.plugin-sidecar/";
+// The Deployment annotations recording what each plugin's `apply()` added,
+// followed by the plugin's name. Deckwatch's bookkeeping: the REST API
+// refuses to change them (`deployments::refuse_bookkeeping`).
+
+/// The env var names a plugin added to the first container.
+pub(crate) const PLUGIN_ENV_ANNOTATION_PREFIX: &str = "deckwatch.plugin-env/";
+/// The sidecars a plugin added.
+pub(crate) const PLUGIN_SIDECAR_ANNOTATION_PREFIX: &str = "deckwatch.plugin-sidecar/";
+/// The ServiceAccount a plugin bound the pods to.
+pub(crate) const PLUGIN_SA_ANNOTATION_PREFIX: &str = "deckwatch.plugin-sa/";
 
 // ── `key_value` config fields ────────────────────────────────────────────────
 
@@ -2739,7 +2747,10 @@ fn apply_service_account(
         ));
     }
     pod_spec.service_account_name = Some(sa_name.clone());
-    dep_annotations.insert(format!("deckwatch.plugin-sa/{}", plugin.name), sa_name);
+    dep_annotations.insert(
+        format!("{PLUGIN_SA_ANNOTATION_PREFIX}{}", plugin.name),
+        sa_name,
+    );
     None
 }
 
