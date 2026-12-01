@@ -304,12 +304,20 @@ applying the object with `apply_manifest`. mcp-k8s's per-resource action
 switches (its read-only mode) aren't exposed either: every action is
 allowed.
 
+`create_deployment` and `update_deployment` also run deckwatch's
+[plugins](PLUGINS.md#which-writes-run-plugins), after these checks: a call
+they refuse runs no plugin, and what the plugins add to the Deployment is
+checked too, before the one write. (The plugins also run on the starter
+Deployment of `create_application`, one of deckwatch's own tools, which these
+checks don't cover; see below.)
+
 ### When a call is refused
 
-The call returns an error (JSON-RPC code `-32000`, as for every tool error;
-mcp-k8s 0.7 returns MCP `isError` results instead, which deckwatch doesn't
-yet) that names the rule. mcp-k8s names its own server's flag and setting;
-deckwatch adds the setting to change on deckwatch:
+The call fails with a message that names the rule: on protocol revision
+2025-11-25, a JSON-RPC error (code `-32000`, as for every tool error); on
+2026-07-28, a result with `isError: true` (see
+[Protocol Details](#protocol-details)). mcp-k8s names its own server's flag
+and setting; deckwatch adds the setting to change on deckwatch:
 
 ```
 rejected by the mcp-k8s workload policy (1 violation):
@@ -318,9 +326,10 @@ These guardrails apply to every typed tool and the custom resource tools. Don't 
 On deckwatch, an admin sets these guardrails in Settings → MCP Tuning → Kubernetes tool guardrails (mcp_tuning.guardrails), not with the mcp-k8s server flags above: allow_load_balancer is an exception to add (mcp_tuning.guardrails.exceptions).
 ```
 
-The `initialize` instructions tell agents to report a refusal to the user
-rather than work around it, and to use `apply_manifest` only when the user
-asks for a raw manifest to be applied.
+The server instructions (in the `initialize` and `server/discover` results)
+tell agents to report a refusal to the user rather than work around it, and
+to use `apply_manifest` only when the user asks for a raw manifest to be
+applied.
 
 ### What the guardrails don't cover
 
@@ -335,7 +344,8 @@ asks for a raw manifest to be applied.
   and refusing pods with node-level access) don't apply to it yet.
 - **`update_deployment` with only `service_account`.** Deckwatch's
   `update_deployment` hands every other field to mcp-k8s, which checks the
-  result; a `service_account`-only update sets `serviceAccountName` itself.
+  result; a `service_account`-only update sets `serviceAccountName` itself
+  (with the plugins' changes, when plugins are loaded).
 - **Kubernetes RBAC is the hard boundary.** The guardrails keep the
   agent-facing tools within sensible limits; they don't replace the RBAC of
   deckwatch's service account, Pod Security Admission or an admission policy
@@ -365,9 +375,9 @@ whose `params._meta` has `io.modelcontextprotocol/protocolVersion` is a
   declare, a missing required argument, or a value of the wrong type or
   outside its allowed values is refused with an error naming it (`null` counts
   as leaving an optional argument out). The mcp-k8s tools, including the
-  three deckwatch replaces (`update_deployment`, `apply_manifest`,
-  `exec_pod`), aren't checked this way; mcp-k8s's typed workload, Service and
-  Ingress tools refuse unknown arguments themselves.
+  four deckwatch serves itself (`create_deployment`, `update_deployment`,
+  `apply_manifest`, `exec_pod`), aren't checked this way; mcp-k8s's typed
+  workload, Service and Ingress tools refuse unknown arguments themselves.
 - **Tools offered:** `tools/list` offers the tools deckwatch serves under the
   current [guardrail settings](#guardrails), each once (`apply_manifest` only
   while it is on), in the same order on both revisions. mcp-k8s's
