@@ -277,3 +277,181 @@ async fn deprovision_publishes_an_event_on_the_applications_deployments() {
         .iter()
         .all(|e| e["regarding"]["name"] == "web-api" && e["regarding"]["uid"] == "uid-web-api"));
 }
+
+// ── ServiceAccounts a provision() result asks for ─────────────────────────────
+
+/// A cluster where `existing` ServiceAccounts are already there (create
+/// answers 409, and the IRSA patch succeeds), `refused` ones can't be created
+/// (403), and every other one is created.
+fn serviceaccount_cluster(
+    existing: &'static [&'static str],
+    refused: &'static [&'static str],
+) -> crate::plugin_fixture::fake_kube::FakeKube {
+    use crate::plugin_fixture::fake_kube::{status, FakeKube};
+    FakeKube::new(move |method, path, body| {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        match (method, path) {
+            ("POST", "/api/v1/namespaces/shop/serviceaccounts") => {
+                let name = body["metadata"]["name"].as_str().unwrap_or_default();
+                if refused.contains(&name) {
+                    Some(status(403, "Forbidden"))
+                } else if existing.contains(&name) {
+                    Some(status(409, "AlreadyExists"))
+                } else {
+                    Some((201, body.clone()))
+                }
+            }
+            ("PATCH", p) if p.starts_with("/api/v1/namespaces/shop/serviceaccounts/") => Some((
+                200,
+                serde_json::json!({
+                    "apiVersion": "v1", "kind": "ServiceAccount",
+                    "metadata": { "name": name, "namespace": "shop" },
+                }),
+            )),
+            _ => None,
+        }
+    })
+}
+
+const WANTS_TWO_ACCOUNTS: &str = r#"{"state":{"A":"1"},"wants_service_accounts":[
+    {"name":"web-aws-sa","irsa_role_arn":"arn:aws:iam::123456789012:role/shop-web"},
+    {"name":"web-db-bootstrap","irsa_role_arn":"arn:aws:iam::123456789012:role/shop-web-bootstrap"}]}"#;
+
+/// deckwatch, not the plugin, creates the ServiceAccounts: its own labels, in
+/// the application's namespace, and an existing one only gets the IRSA
+/// annotation patched.
+#[tokio::test]
+async fn provision_creates_the_service_accounts_the_plugin_asks_for() {
+    let fake = serviceaccount_cluster(&["web-db-bootstrap"], &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(
+        dir.path(),
+        vec![aws(
+            Behavior::output(WANTS_TWO_ACCOUNTS),
+            Behavior::output("{}"),
+        )],
+        Some(fake.client()),
+    )
+    .await;
+    crate::db::ensure_application(&state.db, "shop", "web")
+        .await
+        .unwrap();
+
+    let (status, Json(resource)) = provision(State(state), path(), None).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(
+        resource.plugin_events.is_empty(),
+        "{:?}",
+        resource.plugin_events
+    );
+
+    let requests = fake.requests();
+    let created: Vec<_> = requests.iter().filter(|r| r.method == "POST").collect();
+    assert_eq!(created.len(), 2);
+    let sa = &created[0].body;
+    assert_eq!(sa["metadata"]["name"], "web-aws-sa");
+    assert_eq!(sa["metadata"]["namespace"], "shop");
+    assert_eq!(
+        sa["metadata"]["annotations"]["eks.amazonaws.com/role-arn"],
+        "arn:aws:iam::123456789012:role/shop-web"
+    );
+    assert_eq!(
+        sa["metadata"]["labels"]["app.kubernetes.io/managed-by"],
+        "deckwatch"
+    );
+
+    let patched: Vec<_> = requests.iter().filter(|r| r.method == "PATCH").collect();
+    assert_eq!(patched.len(), 1, "only the existing account is patched");
+    assert_eq!(
+        patched[0].path,
+        "/api/v1/namespaces/shop/serviceaccounts/web-db-bootstrap"
+    );
+    assert_eq!(
+        patched[0].body["metadata"]["annotations"]["eks.amazonaws.com/role-arn"],
+        "arn:aws:iam::123456789012:role/shop-web-bootstrap"
+    );
+}
+
+/// The plugin's objects (a bootstrap Job) may run as one of its accounts, so
+/// the accounts are handled first.
+#[tokio::test]
+async fn provision_creates_service_accounts_before_applying_objects() {
+    let fake = serviceaccount_cluster(&[], &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(
+        dir.path(),
+        vec![aws(
+            Behavior::output(
+                r#"{"wants_service_accounts":[{"name":"web-db-bootstrap"}],
+                    "kubernetes_resources":[{"apiVersion":"batch/v1","kind":"Job",
+                      "metadata":{"name":"web-db-bootstrap","namespace":"shop"},
+                      "spec":{"template":{"spec":{"serviceAccountName":"web-db-bootstrap"}}}}]}"#,
+            ),
+            Behavior::output("{}"),
+        )],
+        Some(fake.client()),
+    )
+    .await;
+    crate::db::ensure_application(&state.db, "shop", "web")
+        .await
+        .unwrap();
+
+    let _ = provision(State(state), path(), None).await.unwrap();
+    let requests = fake.requests();
+    assert!(requests.len() > 1, "{requests:?}");
+    assert_eq!(
+        (requests[0].method.as_str(), requests[0].path.as_str()),
+        ("POST", "/api/v1/namespaces/shop/serviceaccounts"),
+        "the account comes before anything for the Job: {requests:?}"
+    );
+}
+
+/// A ServiceAccount deckwatch can't create is reported against the plugin,
+/// and provisioning still succeeds.
+#[tokio::test]
+async fn a_service_account_that_cant_be_created_is_a_plugin_event() {
+    let fake = serviceaccount_cluster(&[], &["web-aws-sa"]);
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(
+        dir.path(),
+        vec![aws(
+            Behavior::output(WANTS_TWO_ACCOUNTS),
+            Behavior::output("{}"),
+        )],
+        Some(fake.client()),
+    )
+    .await;
+    crate::db::ensure_application(&state.db, "shop", "web")
+        .await
+        .unwrap();
+
+    let (status, Json(resource)) = provision(State(state.clone()), path(), None).await.unwrap();
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        resource.plugin_events.len(),
+        1,
+        "{:?}",
+        resource.plugin_events
+    );
+    let report = &resource.plugin_events[0];
+    assert_eq!(report.plugin, "aws");
+    assert_eq!(report.export, "provision");
+    assert_eq!(report.event.severity, EventSeverity::Error);
+    assert_eq!(report.event.code, codes::K8S_APPLY_FAILED);
+    assert!(
+        report.event.message.contains("ServiceAccount web-aws-sa"),
+        "{}",
+        report.event.message
+    );
+    let object = report.event.object.as_ref().expect("names the account");
+    assert_eq!(
+        (object.kind.as_str(), object.name.as_str()),
+        ("ServiceAccount", "web-aws-sa")
+    );
+    // The other account is still created.
+    assert!(fake
+        .requests()
+        .iter()
+        .any(|r| r.method == "POST" && r.body["metadata"]["name"] == "web-db-bootstrap"));
+    assert_eq!(row_count(&state).await, 1, "resource recorded");
+}
