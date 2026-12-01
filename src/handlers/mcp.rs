@@ -1193,7 +1193,7 @@ fn fence_events(text: &str) -> String {
 
 tokio::task_local! {
     /// Set by [`mcp_k8s_tool`] when a deckwatch tool hands its call to
-    /// mcp-k8s, which counts it in its own Prometheus metrics.
+    /// mcp-k8s: `deckwatch_mcp_tool_calls_total` leaves the call out.
     static DELEGATED: Cell<bool>;
 }
 
@@ -1337,9 +1337,9 @@ async fn call_tool(
         });
     }
     // deckwatch_mcp_tool_calls_total counts the calls deckwatch served
-    // itself; mcp-k8s counts the ones it ran, including those a deckwatch
-    // tool handed to it, in its own Prometheus metrics. The duration metric
-    // reported through `call` covers every call.
+    // itself, as it always has. mcp-k8s counted the ones it ran in its own
+    // Prometheus metrics until 0.8 removed them. The duration metric
+    // reported through `call` (exported over OTLP) covers every call.
     if !delegated {
         let status = if result.is_ok() { "ok" } else { "error" };
         crate::metrics::record_mcp_tool_call(name, status, start.elapsed().as_secs_f64());
@@ -3045,8 +3045,7 @@ async fn tool_refresh_resource(
 // ── mcp-k8s tools deckwatch intercepts ──
 
 /// Hand a call of an intercepted tool to mcp-k8s. Inside
-/// [`call_tool`], mcp-k8s reports into the running `ToolCall` and
-/// counts the call in its own Prometheus metrics.
+/// [`call_tool`], mcp-k8s reports into the running `ToolCall`.
 async fn mcp_k8s_tool(
     state: &AppState,
     tool_name: &str,

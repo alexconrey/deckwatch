@@ -266,3 +266,78 @@ async fn manifests_are_served_only_as_manifest_media_types() {
         }
     }
 }
+
+/// `POST /mcp` through the whole app: the 2026-07-28 request headers
+/// (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`) reach the handler from
+/// non-browser clients and same-origin pages alike. deckwatch sends no CORS
+/// headers, so there is no allow-list to extend; the cross-site guard still
+/// refuses other sites. There is no `GET` stream.
+#[tokio::test]
+async fn mcp_2026_07_28_headers_reach_the_handler() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let app = app(tmp.path()).await;
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {
+            "name": "list_templates", "arguments": {},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    })
+    .to_string();
+    let request = |extra: &[(&str, &str)]| {
+        let mut builder = Request::post("/mcp")
+            .header("host", "deckwatch.example.com")
+            .header("content-type", "application/json")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/call")
+            .header("mcp-name", "list_templates");
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::from(body.clone())).unwrap()
+    };
+
+    for (case, extra) in [
+        ("non-browser client", vec![]),
+        ("same-origin page", vec![("sec-fetch-site", "same-origin")]),
+        (
+            "same-origin page without fetch metadata",
+            vec![("origin", "https://deckwatch.example.com")],
+        ),
+    ] {
+        let response = call(&app, request(&extra)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{case}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["result"]["resultType"], "complete", "{case}: {reply}");
+    }
+
+    // The handler checks the headers against the body.
+    let mismatch = call(&app, request(&[("mcp-name", "list_plugins")])).await;
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+
+    let refused = call(&app, request(&[("sec-fetch-site", "cross-site")])).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+    for method in [Method::GET, Method::DELETE] {
+        let response = call(
+            &app,
+            Request::builder()
+                .method(method.clone())
+                .uri("/mcp")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method}"
+        );
+    }
+}

@@ -161,8 +161,9 @@ fn default_marketplace_url() -> String {
 /// Per-resource-group instruction hints for MCP tools.
 ///
 /// Each field is injected into the `description` of tools in that group at
-/// `tools/list` time. `global` is additionally included in the `initialize`
-/// response `instructions` field (applies to all tool interactions).
+/// `tools/list` time. `global` is additionally included in the server
+/// instructions, the `instructions` of the `initialize` and `server/discover`
+/// results (applies to all tool interactions).
 ///
 /// Groups map to tools by name pattern:
 /// - `namespaces`  → tools containing "namespace"
@@ -608,8 +609,9 @@ pub struct PluginConfig {
     pub sha256: Option<String>,
     /// Admin-set MCP tuning values for this plugin.
     /// Keys match McpTuningField.key values declared in the plugin's metadata.
-    /// Values are prepended to every MCP initialize response as a
-    /// [Plugin: name] block so the AI sees current naming conventions.
+    /// Values are added to the MCP server instructions (`initialize` and
+    /// `server/discover`) as a [Plugin: name] block so the AI sees current
+    /// naming conventions.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub mcp_tuning: std::collections::HashMap<String, String>,
 }
