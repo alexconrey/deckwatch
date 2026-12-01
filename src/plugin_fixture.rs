@@ -18,6 +18,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use serde_json::Value;
+
 use crate::plugins::{LoadedPlugin, PluginMetadata};
 
 /// What one export of a fixture plugin does when called.
@@ -31,6 +33,11 @@ pub enum Behavior {
     /// Log the call's input at info level through the PDK, then return
     /// `output`. Lets a test see exactly what the host sent.
     LogInputThenOutput(String),
+    /// Return `output` if the call's input contains `needle`, and `{}`
+    /// otherwise: a plugin that acts only on the Deployments that opt in,
+    /// with `needle` an annotation as the host serializes it
+    /// (`"<key>":"<value>"`).
+    OutputIfInputContains { needle: String, output: String },
     /// Report `message` through `error_set` and return 1, which is what
     /// `extism_pdk` does when a `#[plugin_fn]` returns `Err`.
     Fail(String),
@@ -51,6 +58,15 @@ impl Behavior {
     pub fn logs_then_output(logs: &[(LogLevel, &str)], json: impl Into<String>) -> Self {
         Self::Output {
             logs: logs.iter().map(|(l, s)| (*l, s.to_string())).collect(),
+            output: json.into(),
+        }
+    }
+
+    /// [`Behavior::OutputIfInputContains`] for a Deployment annotation (or
+    /// pod label) `key: value`.
+    pub fn output_if_annotated(key: &str, value: &str, json: impl Into<String>) -> Self {
+        Self::OutputIfInputContains {
+            needle: format!("{}:{}", Value::from(key), Value::from(value)),
             output: json.into(),
         }
     }
@@ -130,6 +146,15 @@ impl FixturePlugin {
                         "    (call $log_info (call $put_input))\n    (call $output_set (call $put (i32.const {at}) (i32.const {len})) (i64.const {len}))\n    (i32.const 0)"
                     );
                 }
+                Behavior::OutputIfInputContains { needle, output } => {
+                    let (needle_at, needle_len) = place(needle, &mut data);
+                    let (at, len) = place(output, &mut data);
+                    let (empty_at, empty_len) = place("{}", &mut data);
+                    let _ = writeln!(
+                        body,
+                        "    (if (call $input_contains (i32.const {needle_at}) (i32.const {needle_len}))\n      (then (call $output_set (call $put (i32.const {at}) (i32.const {len})) (i64.const {len})))\n      (else (call $output_set (call $put (i32.const {empty_at}) (i32.const {empty_len})) (i64.const {empty_len}))))\n    (i32.const 0)"
+                    );
+                }
                 Behavior::Fail(message) => {
                     let (at, len) = place(message, &mut data);
                     let _ = writeln!(
@@ -188,6 +213,30 @@ impl FixturePlugin {
         (local.set $i (i64.add (local.get $i) (i64.const 1)))
         (br $copy)))
     (local.get $h))
+  ;; Whether the call's input contains the `len` bytes at `src` in this
+  ;; module's memory.
+  (func $input_contains (param $src i32) (param $len i32) (result i32)
+    (local $n i64) (local $i i64) (local $j i32)
+    (local.set $n (call $input_length))
+    (block $absent
+      (loop $next
+        (br_if $absent
+          (i64.gt_u (i64.add (local.get $i) (i64.extend_i32_u (local.get $len))) (local.get $n)))
+        (local.set $j (i32.const 0))
+        (block $mismatch
+          (loop $compare
+            (if (i32.ge_u (local.get $j) (local.get $len))
+              (then (return (i32.const 1))))
+            (br_if $mismatch
+              (i32.ne
+                (call $input_load_u8
+                  (i64.add (local.get $i) (i64.extend_i32_u (local.get $j))))
+                (i32.load8_u (i32.add (local.get $src) (local.get $j)))))
+            (local.set $j (i32.add (local.get $j) (i32.const 1)))
+            (br $compare)))
+        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+        (br $next)))
+    (i32.const 0))
 {funcs})"#
         )
     }

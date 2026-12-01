@@ -187,6 +187,9 @@ export interface CreateDeploymentRequest {
   ports?: ContainerPortInput[];
   env?: { name: string; value: string }[];
   labels?: Record<string, string>;
+  // The Deployment's own annotations (`metadata.annotations`), which plugins
+  // read to decide whether to act; set before the plugins run.
+  annotations?: Record<string, string>;
   command?: string[];
   args?: string[];
   resource_limits?: ResourceSpec;
@@ -204,12 +207,17 @@ export interface UpdateDeploymentRequest {
   env?: { name: string; value: string }[];
   command?: string[];
   args?: string[];
+  // Replaced together; leave both out to keep the container's resources.
   resource_limits?: ResourceSpec;
   resource_requests?: ResourceSpec;
   liveness_probe?: ProbeInput;
   readiness_probe?: ProbeInput;
   startup_probe?: ProbeInput;
+  // Changes to the Deployment's own annotations, which plugins read: a value
+  // adds or replaces the key, `null` removes it, and keys left out are kept.
+  annotations?: Record<string, string | null>;
   pod_labels?: Record<string, string>;
+  // The pod template's annotations, which plugins don't read. Replaces them all.
   pod_annotations?: Record<string, string>;
   node_selector?: Record<string, string>;
   node_affinity?: NodeAffinityConfig;
