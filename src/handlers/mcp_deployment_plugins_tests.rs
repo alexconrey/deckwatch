@@ -313,30 +313,28 @@ fn expected_effects() -> Value {
     })
 }
 
-/// The plugin's follow-ups once the Deployment is written: the ConfigMap it
-/// returned (discovery, then server-side apply) and its ServiceAccount.
-/// They run in the background, ServiceAccounts last.
+/// The plugin's follow-ups once the Deployment is written, in order: its
+/// ServiceAccount, then the ConfigMap it returned (discovery, then
+/// server-side apply). They run in the background.
 async fn followups(fake: &FakeKube) -> Vec<(String, String, Value)> {
+    let followup = |r: &Recorded| {
+        r.path == "/api/v1"
+            || r.path.contains("/configmaps/")
+            || r.path.ends_with("/serviceaccounts")
+    };
     for _ in 0..500 {
-        let requests = fake.requests();
-        if requests
-            .iter()
-            .any(|r| r.path.ends_with("/serviceaccounts"))
-        {
+        let requests: Vec<Recorded> = fake.requests().into_iter().filter(followup).collect();
+        let done = |end: &str| requests.iter().any(|r| r.path.ends_with(end));
+        if done("/serviceaccounts") && done("/configmaps/from-plugin") {
             return requests
                 .into_iter()
-                .filter(|r| {
-                    r.path == "/api/v1"
-                        || r.path.contains("/configmaps/")
-                        || r.path.ends_with("/serviceaccounts")
-                })
                 .map(|r| (r.method, r.path, r.body))
                 .collect();
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!(
-        "the plugin's ServiceAccount was never created: {:#?}",
+        "the plugin's follow-ups never finished: {:#?}",
         fake.requests()
     );
 }
@@ -349,17 +347,18 @@ fn assert_followups(followups: &[(String, String, Value)]) {
     assert_eq!(
         paths,
         [
+            ("POST", "/api/v1/namespaces/shop/serviceaccounts"),
             ("GET", "/api/v1"),
             ("PATCH", "/api/v1/namespaces/shop/configmaps/from-plugin"),
-            ("POST", "/api/v1/namespaces/shop/serviceaccounts"),
         ]
     );
-    let sa = &followups[2].2;
+    let sa = &followups[0].2;
     assert_eq!(sa["metadata"]["name"], "web-identity");
     assert_eq!(
         sa["metadata"]["annotations"]["eks.amazonaws.com/role-arn"],
         "arn:aws:iam::123456789012:role/web"
     );
+    assert_eq!(followups[2].2["data"]["k"], "v");
 }
 
 /// The plugin status rows: (application, plugin, health, event codes).
