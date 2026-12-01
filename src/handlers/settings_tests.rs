@@ -37,6 +37,24 @@ fn test_ai_providers_default_true() {
 }
 
 #[test]
+fn test_marketplace_url_default_is_https() {
+    // The Marketplace page fetches the catalog from the browser, which blocks
+    // an http:// URL as mixed content when deckwatch is served over HTTPS.
+    let settings: DeckwatchSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(
+        settings.marketplace_url,
+        "https://market.deckwatch.io/catalog.json"
+    );
+    // The default applies only when no URL is stored: a stored one, such as
+    // the old http:// default, is kept as it is, and "" stays disabled.
+    for stored in ["http://market.deckwatch.io/catalog.json", ""] {
+        let json = serde_json::json!({ "marketplace_url": stored }).to_string();
+        let settings: DeckwatchSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(settings.marketplace_url, stored);
+    }
+}
+
+#[test]
 fn test_roundtrip_serialization() {
     let settings = DeckwatchSettings {
         allowed_namespaces: vec!["team-a".to_string(), "team-b".to_string()],

@@ -155,7 +155,7 @@ pub const GIT_TOKEN_ENDPOINTS: &[EndpointId] = &[
 ];
 
 fn default_marketplace_url() -> String {
-    "http://market.deckwatch.io/catalog.json".to_string()
+    "https://market.deckwatch.io/catalog.json".to_string()
 }
 
 /// Per-resource-group instruction hints for MCP tools.

@@ -19,6 +19,14 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **If your settings still say `http://market.deckwatch.io/catalog.json`,
+  change it to `https://market.deckwatch.io/catalog.json`** (**Settings →
+  Advanced → Marketplace URL**). The default is now the `https://` URL (see
+  Fixed), but it applies only when the settings store no `marketplace_url`.
+  Every save in the Settings page stores the URL it shows, so settings saved
+  before this release usually still have the `http://` one, and on a
+  deckwatch served over HTTPS the browser blocks it: the Marketplace shows a
+  fetch error instead of the catalog.
 - **A REST deployment update keeps the container's resources unless it sets
   them.** `PUT /api/namespaces/{ns}/deployments/{name}` used to remove the
   first container's CPU and memory requests and limits whenever the request
@@ -439,6 +447,12 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **The plugin Marketplace loads when deckwatch is served over HTTPS.** The
+  default `marketplace_url` was `http://market.deckwatch.io/catalog.json`.
+  The browser fetches the catalog itself, so on an HTTPS page it blocked
+  that request as mixed content. The default, and the Settings page's
+  placeholder for the field, are now `https://market.deckwatch.io/catalog.json`.
+  A URL already stored in the settings is kept; see Upgrade notes.
 - **Saving a Deployment's pod labels and annotations, or its node affinity,
   no longer removes its container's CPU and memory requests and limits.** The
   REST update replaced the first container's resources on every call, so a
