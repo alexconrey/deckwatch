@@ -572,6 +572,7 @@ fn build_deployment_from_request(
             name: Some(req.name.clone()),
             namespace: Some(ns.to_string()),
             labels: Some(labels.clone()),
+            annotations: crate::handlers::deployments::new_annotations(req.annotations.clone())?,
             ..Default::default()
         },
         spec: Some(DeploymentSpec {
@@ -702,7 +703,7 @@ pub async fn validate_update(
 ) -> Result<Json<ValidateResponse>, AppError> {
     let api = state.deployments_api(&ns)?;
     let existing = api.get(&name).await?;
-    let candidate = apply_update(existing, req);
+    let candidate = apply_update(existing, req)?;
 
     // `replace()` with dry_run=true runs the full admission chain (validating
     // webhooks, PSA, quota) without persisting. We deliberately use replace
@@ -733,7 +734,11 @@ pub async fn validate_update(
 /// Kept in sync with `deployments::update` by only touching fields the
 /// update handler also touches. If a new field is added there, add it here
 /// too or the dry-run will silently diverge from the real save.
-fn apply_update(mut dep: Deployment, req: UpdateDeploymentRequest) -> Deployment {
+fn apply_update(mut dep: Deployment, req: UpdateDeploymentRequest) -> Result<Deployment, AppError> {
+    if let Some(changes) = req.annotations {
+        crate::handlers::deployments::merge_annotations(&mut dep, changes)?;
+    }
+
     let ports_specified = req.port.is_some() || req.ports.is_some();
     let resolved_ports = if ports_specified {
         crate::handlers::deployments::resolve_ports(req.port, req.ports)
@@ -797,10 +802,12 @@ fn apply_update(mut dep: Deployment, req: UpdateDeploymentRequest) -> Deployment
                 if ports_specified {
                     container.ports = resolved_ports;
                 }
-                container.resources = crate::handlers::deployments::build_resources(
-                    req.resource_requests,
-                    req.resource_limits,
-                );
+                if req.resource_requests.is_some() || req.resource_limits.is_some() {
+                    container.resources = crate::handlers::deployments::build_resources(
+                        req.resource_requests,
+                        req.resource_limits,
+                    );
+                }
                 if let Some(probe) = req.liveness_probe {
                     container.liveness_probe =
                         Some(crate::handlers::deployments::build_probe(probe));
@@ -817,7 +824,7 @@ fn apply_update(mut dep: Deployment, req: UpdateDeploymentRequest) -> Deployment
         }
     }
 
-    dep
+    Ok(dep)
 }
 
 // ============================================================

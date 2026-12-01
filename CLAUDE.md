@@ -458,6 +458,11 @@ plugins.
   "Which writes run plugins" in `docs/PLUGINS.md` keeps that list. Each plugin
   decides whether to act, usually from annotations it defines on the
   Deployment itself (`metadata.annotations`, not the pod template's).
+  Callers opt in through the Deployment's own `annotations` (REST create and
+  update, MCP `create_deployment` and `update_deployment`), set before the
+  plugins run; an update merges them and `null` removes a key. Changes to
+  deckwatch's bookkeeping annotations are refused
+  (`deployments::check_bookkeeping`).
 - **Per application:** plugins that declare resources are provisioned from the
   application's Infrastructure tab or with MCP `provision_resource`.
   `reconcile_application_plugins()` in `src/watcher.rs` then server-side-applies

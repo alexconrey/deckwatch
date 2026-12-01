@@ -3037,8 +3037,8 @@ checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
 
 [[package]]
 name = "mcp-k8s"
-version = "0.8.0"
-source = "git+https://github.com/alexconrey/mcp-k8s.git?tag=v0.8.0#2e6451b2c621586893f78df831b37a596adf7e59"
+version = "0.8.1"
+source = "git+https://github.com/alexconrey/mcp-k8s.git?tag=v0.8.1#24978599308dc1fb8dbcf76b013e87a141adc380"
 dependencies = [
  "base64 0.23.1",
  "futures",

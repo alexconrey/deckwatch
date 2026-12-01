@@ -426,8 +426,10 @@ const handleEdit = async (values: CreateDeploymentRequest) => {
       env: values.env,
       command: values.command,
       args: values.args,
-      resource_requests: values.resource_requests,
-      resource_limits: values.resource_limits,
+      // An update that leaves both out keeps the resources, so send empty
+      // ones when every resource field was cleared.
+      resource_requests: values.resource_requests ?? { cpu: null, memory: null },
+      resource_limits: values.resource_limits ?? { cpu: null, memory: null },
       liveness_probe: values.liveness_probe,
       readiness_probe: values.readiness_probe,
       startup_probe: values.startup_probe,

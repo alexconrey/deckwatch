@@ -19,6 +19,12 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **A REST deployment update keeps the container's resources unless it sets
+  them.** `PUT /api/namespaces/{ns}/deployments/{name}` used to remove the
+  first container's CPU and memory requests and limits whenever the request
+  left out both `resource_requests` and `resource_limits` (see Fixed). A
+  client that cleared them that way must now send both as `{}`; the web UI's
+  edit form does when every resource field is empty. (#441)
 - **The MCP server instructions start with deckwatch's rules and pointers
   to the new skills; your global MCP Tuning guidance now follows them.** It
   used to come first. Clients may keep only the start of the instructions
@@ -192,6 +198,35 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Added
 
+- **The Deployment's own annotations in the REST API, so a REST call can opt a
+  Deployment in to a plugin.** `POST /api/namespaces/{ns}/deployments` and
+  `PUT /api/namespaces/{ns}/deployments/{name}` take `annotations`, the
+  Deployment's `metadata.annotations`, which plugins read to decide whether to
+  act. They're in place before the plugins run, so the plugin's changes go out
+  in the same write. An update merges them: a key with a value is added or
+  replaced, a key set to `null` is removed, and the others are kept, so an
+  update of only `annotations` changes nothing else. `pod_annotations` still
+  sets the pod template's annotations, which plugins don't read. Opting an
+  existing Deployment in used to take the YAML editor, kubectl or
+  `apply_manifest`, then another save. The annotations deckwatch writes itself
+  to keep track of what plugins and its reconcilers changed
+  (`deckwatch.plugin-env/<plugin>`, `deckwatch.plugin-sidecar/<plugin>`,
+  `deckwatch.plugin-sa/<plugin>`, `plugins.deckwatch.io/fields-owner` and
+  `observability.deckwatch.io/otel-env`) are refused with 400, naming them,
+  and MCP `create_deployment` and `update_deployment` refuse them in their
+  `annotations` too. Plugins' opt-in keys aren't refused, under
+  `deckwatch.io/` or `<plugin>.deckwatch.io/` either. See
+  [docs/PLUGINS.md](docs/PLUGINS.md#opt-in-annotations). (#441)
+- **MCP `update_deployment` takes `annotations`, the Deployment's own**
+  (mcp-k8s v0.8.1), so an agent can opt an existing Deployment in to a plugin
+  in one call. They're merged as through the REST update (`null` removes a
+  key), don't change the pod template by themselves, and can be the only
+  field. With plugins loaded, the plugins act on the new annotations and their
+  changes go out in the same write. An update of only `pod_annotations` is
+  accepted too; deckwatch used to refuse it ("At least one field must be
+  provided"). `pod_annotations` and `update_deployment_annotations` set the
+  pod template's annotations, which plugins don't read;
+  `update_deployment_annotations` merges the keys it's given. (#441)
 - **Agent Skills over MCP.** 2026-07-28 clients now get step-by-step
   skills through the MCP Skills extension (`io.modelcontextprotocol/skills`):
   `deploy-app` (an application, its Deployment, a Service or Ingress, GitOps
@@ -404,6 +439,13 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **Saving a Deployment's pod labels and annotations, or its node affinity,
+  no longer removes its container's CPU and memory requests and limits.** The
+  REST update replaced the first container's resources on every call, so a
+  save that didn't include them, as these two editors' don't, removed them,
+  and the pods restarted without them. Now an update replaces the resources
+  only when it gives `resource_requests` or `resource_limits`, as with ports.
+  (#441)
 - **MCP `create_deployment`, `update_deployment` and `create_application`
   now run plugins, as the web UI and REST API do.** No MCP write ran them, so
   a Deployment an agent created or updated got no plugin env vars, sidecars,
@@ -509,6 +551,9 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 - Rust 1.99 → 1.100, for the release image's `rust:1.100-bookworm` build
   stages and the toolchain pinned in `rust-toolchain.toml`. (#406)
+- mcp-k8s v0.8.0 → v0.8.1: `update_deployment`'s `annotations` (see Added),
+  and annotation descriptions that say which object they change. kube and
+  k8s-openapi are unchanged. (#441)
 - mcp-k8s v0.7.0 → v0.8.0: protocol revision 2026-07-28 and its helpers, and
   `get_pod_logs` `previous` (see Added); its Prometheus metrics are gone (see
   Upgrade notes). deckwatch now uses the library's JSON-RPC types, whose

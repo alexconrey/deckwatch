@@ -118,9 +118,11 @@ paths:
       tags: [Deployments]
       summary: Create a deployment
       description: |
-        Plugins run before the Deployment is created. Their events (warnings
-        included, even on success) are returned in `plugin_events`; a failing
-        plugin is skipped and never fails the request.
+        Plugins run before the Deployment is created, on the Deployment with
+        its `annotations`, so an annotation that opts it in to a plugin takes
+        effect in this create. Their events (warnings included, even on
+        success) are returned in `plugin_events`; a failing plugin is skipped
+        and never fails the request.
       requestBody:
         required: true
         content:
@@ -148,8 +150,11 @@ paths:
               schema: { $ref: "#/components/schemas/DeploymentDetailResponse" }
     put:
       tags: [Deployments]
-      summary: Update a deployment (image, replicas, env, resources, probes)
-      description: Plugins run on the updated Deployment; see `plugin_events`.
+      summary: Update a deployment (image, replicas, env, resources, probes, annotations)
+      description: |
+        Fields left out are kept. Plugins run on the updated Deployment, with
+        its `annotations` already changed, so an annotation that opts it in to
+        a plugin takes effect in this write; see `plugin_events`.
       requestBody:
         required: true
         content:
@@ -1314,6 +1319,18 @@ components:
         labels:
           type: object
           additionalProperties: { type: string }
+        annotations:
+          type: object
+          description: |
+            The Deployment's own annotations (`metadata.annotations`), which
+            plugins read to decide whether to act. They are set before the
+            plugins run. The annotations deckwatch writes itself to keep track
+            of what plugins and its reconcilers changed are refused with 400:
+            `deckwatch.plugin-env/<plugin>`, `deckwatch.plugin-sidecar/<plugin>`,
+            `deckwatch.plugin-sa/<plugin>`, `plugins.deckwatch.io/fields-owner`
+            and `observability.deckwatch.io/otel-env`.
+          additionalProperties: { type: string }
+          example: { "example.deckwatch.io/enabled": "true" }
         command:
           type: array
           items: { type: string }
@@ -1328,6 +1345,7 @@ components:
 
     UpdateDeploymentRequest:
       type: object
+      description: Every field is optional, and a field left out is kept.
       properties:
         image:    { type: string }
         replicas: { type: integer }
@@ -1336,11 +1354,37 @@ components:
           items: { $ref: "#/components/schemas/EnvVarInput" }
         command: { type: array, items: { type: string } }
         args:    { type: array, items: { type: string } }
-        resource_limits:   { $ref: "#/components/schemas/ResourceSpec" }
-        resource_requests: { $ref: "#/components/schemas/ResourceSpec" }
+        resource_limits:
+          allOf: [{ $ref: "#/components/schemas/ResourceSpec" }]
+          description: |
+            Replaced together with `resource_requests`: give either and both
+            are replaced (one left out has none). Leave both out to keep the
+            container's resources; send `{}` for both to clear them.
+        resource_requests:
+          allOf: [{ $ref: "#/components/schemas/ResourceSpec" }]
+          description: See `resource_limits`.
         liveness_probe:    { $ref: "#/components/schemas/ProbeInput" }
         readiness_probe:   { $ref: "#/components/schemas/ProbeInput" }
         startup_probe:     { $ref: "#/components/schemas/ProbeInput" }
+        annotations:
+          type: object
+          description: |
+            Changes to the Deployment's own annotations (`metadata.annotations`),
+            which plugins read to decide whether to act: a key with a value is
+            added or replaced, a key set to `null` is removed, and keys left
+            out are kept. They're made before the plugins run, in the same
+            write. A change to an annotation deckwatch writes itself (see
+            `CreateDeploymentRequest.annotations`) is refused with 400; sending
+            one with the value it already has isn't a change.
+          additionalProperties: { type: string, nullable: true }
+          example: { "example.deckwatch.io/enabled": "true", "example.deckwatch.io/legacy": null }
+        pod_annotations:
+          type: object
+          description: |
+            The pod template's annotations (`spec.template.metadata.annotations`),
+            which plugins don't read; not the Deployment's own (`annotations`).
+            Replaces the whole set; `{}` clears it.
+          additionalProperties: { type: string }
 
     DeploymentSummary:
       type: object
