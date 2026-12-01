@@ -125,7 +125,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `registry.internalUrl`, to the registry Service
   (`<release>-registry.<ns>.svc.cluster.local:5000`) or to the same hostname.
   The chart's default (no `publicUrl`) and ingresses with TLS need no change.
-  (#419, PR_NUMBER)
+  (#419, #428)
 
 ### Security
 
@@ -247,7 +247,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   the check that a pushed image can be pulled. With both URLs set, as in the
   k3d setup, pushes to the internal URL now get `--insecure-registry`, which
   they didn't before. See
-  [docs/REGISTRY.md](docs/REGISTRY.md#plain-http-or-https). (#419, PR_NUMBER)
+  [docs/REGISTRY.md](docs/REGISTRY.md#plain-http-or-https). (#419, #428)
 - **Plugin calls no longer stall the server, so the pod stops restarting.**
   Plugins ran on the async runtime's worker threads, and a container CPU
   limit under 2 cores leaves the runtime a single worker. While a plugin ran
