@@ -3103,16 +3103,19 @@ async fn tool_mcp_update_deployment(
         || args.get("resource_requests").is_some()
         || args.get("liveness_probe").is_some()
         || args.get("readiness_probe").is_some()
-        || args.get("startup_probe").is_some();
+        || args.get("startup_probe").is_some()
+        || args.get("annotations").is_some()
+        || args.get("pod_annotations").is_some();
 
     if service_account.is_none() && !has_other_updates {
         return Err(
             "At least one field must be provided: image, replicas, env, env_from, command, \
              args, port, ports, resource_limits, resource_requests, liveness_probe, \
-             readiness_probe, startup_probe, or service_account"
+             readiness_probe, startup_probe, annotations, pod_annotations, or service_account"
                 .to_string(),
         );
     }
+    check_update_annotations(state, ns, name, args).await?;
 
     // With plugins loaded, the update is one write with the plugins' changes
     // added: through mcp-k8s's checks, which take `service_account` as its
@@ -3158,10 +3161,49 @@ async fn tool_mcp_update_deployment(
     Ok(result.unwrap_or_else(|| format!("Deployment {name} updated in namespace {ns}")))
 }
 
+/// `update_deployment`'s `annotations` (the Deployment's own) can't change
+/// deckwatch's bookkeeping annotations, as through the REST API, with or
+/// without plugins, before mcp-k8s runs. Naming one with the value it has
+/// isn't a change, so the Deployment is read only when the call names one.
+async fn check_update_annotations(
+    state: &AppState,
+    ns: &str,
+    name: &str,
+    args: &serde_json::Value,
+) -> Result<(), String> {
+    let Some(annotations) = args.get("annotations").and_then(|a| a.as_object()) else {
+        return Ok(());
+    };
+    if !annotations
+        .keys()
+        .any(|key| super::deployments::is_bookkeeping_annotation(key))
+    {
+        return Ok(());
+    }
+    let api = state.deployments_api(ns).map_err(|e| e.to_string())?;
+    let current = api.get(name).await.map_err(|e| e.to_string())?;
+    // As mcp-k8s reads them: null removes a key, other scalars are strings.
+    let changes: Vec<(&str, Option<String>)> = annotations
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(value) => Some(value.clone()),
+                other => Some(other.to_string()),
+            };
+            (key.as_str(), value)
+        })
+        .collect();
+    super::deployments::check_bookkeeping_changes(
+        current.metadata.annotations.as_ref(),
+        changes.iter().map(|(key, value)| (*key, value.as_deref())),
+    )
+}
+
 fn enhanced_update_deployment_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "update_deployment",
-        "description": "Update (merge patch) an existing deployment. Supports changing image, replicas, env vars, readiness/liveness/startup probes, and service account.",
+        "description": "Update (merge patch) an existing deployment. Supports changing image, replicas, env vars, readiness/liveness/startup probes, the Deployment's own annotations (no rollout), pod template annotations, and service account.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3235,6 +3277,19 @@ fn enhanced_update_deployment_tool_definition() -> serde_json::Value {
                     },
                     "required": ["probe_type"],
                     "additionalProperties": false
+                },
+                "annotations": {
+                    "type": "object",
+                    "description": format!(
+                        "Annotations on the Deployment itself (metadata.annotations), not on its pods. Merged into the existing ones: keys given are added or replaced, other keys are kept, and a null value removes that key. The pod template is untouched, so no pods are replaced. Plugins read these annotations to decide whether to act, and run in the same write, so this opts an existing Deployment in to a plugin. deckwatch's own bookkeeping annotations ({}) can't be changed. For the pods' annotations use pod_annotations",
+                        super::deployments::bookkeeping_annotations_list()
+                    ),
+                    "additionalProperties": { "type": ["string", "null"] }
+                },
+                "pod_annotations": {
+                    "type": "object",
+                    "description": "Annotations on the pod template (spec.template.metadata.annotations), merged into the existing ones: keys given are added or replaced. This changes the pod template, so it rolls out new pods, like an image change. Plugins don't read them. For the Deployment's own annotations use annotations",
+                    "additionalProperties": { "type": "string" }
                 },
                 "service_account": { "type": "string", "description": "Service account name to assign to the deployment's pod template (optional)" }
             },

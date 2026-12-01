@@ -743,17 +743,28 @@ const BOOKKEEPING_ANNOTATIONS: [&str; 2] = [
 /// Whether `key` is an annotation deckwatch writes on Deployments to keep
 /// track of what it did. Plugins' own keys never are, even under the same
 /// domains (`deckwatch.io/otel`, `example.deckwatch.io/enabled`).
-fn is_bookkeeping_annotation(key: &str) -> bool {
+pub(crate) fn is_bookkeeping_annotation(key: &str) -> bool {
     BOOKKEEPING_ANNOTATION_PREFIXES
         .iter()
         .any(|prefix| key.starts_with(prefix))
         || BOOKKEEPING_ANNOTATIONS.contains(&key)
 }
 
+/// Deckwatch's bookkeeping annotations, for descriptions:
+/// `deckwatch.plugin-env/<plugin>, …, observability.deckwatch.io/otel-env`.
+pub(crate) fn bookkeeping_annotations_list() -> String {
+    BOOKKEEPING_ANNOTATION_PREFIXES
+        .iter()
+        .map(|prefix| format!("{prefix}<plugin>"))
+        .chain(BOOKKEEPING_ANNOTATIONS.iter().map(|key| key.to_string()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Refuse a request that would change any of `keys` that is one of
 /// deckwatch's bookkeeping annotations: the error, naming them all. The one
 /// check for the Deployment's annotations from the REST API and MCP
-/// (`create_deployment`'s `annotations`).
+/// (`create_deployment`'s and `update_deployment`'s `annotations`).
 pub(crate) fn check_bookkeeping<'a>(keys: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
     let refused: Vec<&str> = keys
         .into_iter()
@@ -775,9 +786,20 @@ pub(crate) fn check_bookkeeping<'a>(keys: impl IntoIterator<Item = &'a str>) -> 
     }
 }
 
-/// [`check_bookkeeping`] for the REST API: 400.
-fn refuse_bookkeeping<'a>(keys: impl IntoIterator<Item = &'a str>) -> Result<(), AppError> {
-    check_bookkeeping(keys).map_err(AppError::BadRequest)
+/// [`check_bookkeeping`] for changes to the annotations `current`: a key
+/// given a value it doesn't have, or `None` (removed) while it has one, is
+/// changed. Naming one with the value it already has isn't a change, so a
+/// client can send back the annotations it read.
+pub(crate) fn check_bookkeeping_changes<'a>(
+    current: Option<&BTreeMap<String, String>>,
+    changes: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Result<(), String> {
+    check_bookkeeping(
+        changes
+            .into_iter()
+            .filter(|(key, value)| current.and_then(|a| a.get(*key)).map(String::as_str) != *value)
+            .map(|(key, _)| key),
+    )
 }
 
 /// A new Deployment's annotations, from a create's `annotations` (`None` for
@@ -786,27 +808,26 @@ pub(crate) fn new_annotations(
     annotations: Option<BTreeMap<String, String>>,
 ) -> Result<Option<BTreeMap<String, String>>, AppError> {
     let annotations = annotations.unwrap_or_default();
-    refuse_bookkeeping(annotations.keys().map(String::as_str))?;
+    check_bookkeeping(annotations.keys().map(String::as_str)).map_err(AppError::BadRequest)?;
     Ok((!annotations.is_empty()).then_some(annotations))
 }
 
 /// Merge an update's `annotations` into the Deployment's own: a key with a
 /// value is added or replaced, a key with `None` (JSON `null`) is removed,
 /// and the keys `changes` leaves out are kept. A change to one of deckwatch's
-/// bookkeeping annotations is refused (400), and nothing is changed; naming
-/// one with the value it already has isn't a change, so a client can send
-/// back the annotations it read.
+/// bookkeeping annotations is refused (400), and nothing is changed
+/// ([`check_bookkeeping_changes`]).
 pub(crate) fn merge_annotations(
     deployment: &mut Deployment,
     changes: BTreeMap<String, Option<String>>,
 ) -> Result<(), AppError> {
-    let current = deployment.metadata.annotations.as_ref();
-    refuse_bookkeeping(
+    check_bookkeeping_changes(
+        deployment.metadata.annotations.as_ref(),
         changes
             .iter()
-            .filter(|(key, value)| current.and_then(|a| a.get(*key)) != value.as_ref())
-            .map(|(key, _)| key.as_str()),
-    )?;
+            .map(|(key, value)| (key.as_str(), value.as_deref())),
+    )
+    .map_err(AppError::BadRequest)?;
     if changes.is_empty() {
         return Ok(());
     }

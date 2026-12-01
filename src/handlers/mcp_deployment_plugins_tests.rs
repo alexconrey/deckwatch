@@ -1375,9 +1375,233 @@ async fn an_mcp_create_refuses_bookkeeping_annotations() {
     }
 }
 
+/// `web` with these annotations of its own.
+fn annotated_web(annotations: Value) -> Value {
+    let mut deployment = web();
+    deployment["metadata"]["annotations"] = annotations;
+    deployment
+}
+
+/// MCP `update_deployment` with only `annotations` that adds the opt-in gets
+/// the plugin's changes into the same write: mcp-k8s's held patch, with the
+/// annotation, plus the plugin's changes, sent once. The same as the REST
+/// update.
+#[tokio::test]
+async fn an_mcp_update_with_only_annotations_opts_in_in_the_same_write() {
+    let before = annotated_web(json!({ "team": "shop" }));
+
+    // REST.
+    let rest = Cluster::with(before.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let rest_state = test_state(dir.path(), vec![opt_in_vault()], Some(rest.kube().client())).await;
+    rest_update(&rest_state, json!({ "annotations": { OPT_IN: "true" } }))
+        .await
+        .unwrap();
+
+    // MCP.
+    let mcp = Cluster::with(before);
+    let kube = mcp.kube();
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path(), vec![opt_in_vault()], Some(kube.client())).await;
+    crate::plugin_status::spawn_worker(&state);
+    let args = json!({ "namespace": "shop", "name": "web", "annotations": { OPT_IN: "true" } });
+    let text = call(&state, "update_deployment", args).await.unwrap();
+    assert_warning_fenced(&split(&text).1);
+
+    let writes = sent(&kube, "PATCH", WEB, false);
+    assert_eq!(writes.len(), 1, "one write: {writes:#?}");
+    let write = &writes[0];
+    assert_eq!(write["metadata"]["resourceVersion"], "1", "a precondition");
+    assert_eq!(write["metadata"]["annotations"][OPT_IN], "true");
+    assert_eq!(
+        write["metadata"]["annotations"]["deckwatch.plugin-sa/vault"],
+        "web-identity"
+    );
+    assert!(
+        write["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c["name"] == "agent")),
+        "{write}"
+    );
+    let stored = mcp.stored();
+    assert_eq!(plugin_effects(&stored), expected_effects());
+    assert_eq!(stored["metadata"]["annotations"][OPT_IN], "true");
+    assert_eq!(stored["metadata"]["annotations"]["team"], "shop");
+    assert_eq!(
+        stored["metadata"]["annotations"],
+        rest.stored()["metadata"]["annotations"]
+    );
+    assert_eq!(plugin_effects(&rest.stored()), expected_effects());
+    assert_followups(&followups(&kube).await);
+}
+
+/// A `null` in `update_deployment`'s `annotations` removes the key. With a
+/// plugin loaded, the null survives into the patch deckwatch writes, next to
+/// the annotations the plugin adds. Removing the opt-in itself means the
+/// plugin doesn't act.
+#[tokio::test]
+async fn an_mcp_update_removing_an_annotation_writes_the_null() {
+    let cluster = Cluster::with(annotated_web(json!({ OPT_IN: "true", "obsolete": "1" })));
+    let kube = cluster.kube();
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path(), vec![opt_in_vault()], Some(kube.client())).await;
+    let args = json!({ "namespace": "shop", "name": "web", "annotations": { "obsolete": null } });
+    call(&state, "update_deployment", args).await.unwrap();
+
+    let writes = sent(&kube, "PATCH", WEB, false);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    let annotations = writes[0]["metadata"]["annotations"]
+        .as_object()
+        .expect("annotations in the patch");
+    assert_eq!(
+        annotations.get("obsolete"),
+        Some(&Value::Null),
+        "{annotations:?}"
+    );
+    assert_eq!(annotations["deckwatch.plugin-env/vault"], "FROM_PLUGIN");
+    let stored = cluster.stored();
+    assert!(
+        stored["metadata"]["annotations"].get("obsolete").is_none(),
+        "{stored}"
+    );
+    assert_eq!(stored["metadata"]["annotations"][OPT_IN], "true");
+    assert_eq!(plugin_effects(&stored), expected_effects());
+
+    // Removing the opt-in.
+    let cluster = Cluster::with(annotated_web(json!({ OPT_IN: "true", "team": "shop" })));
+    let kube = cluster.kube();
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path(), vec![opt_in_vault()], Some(kube.client())).await;
+    let args = json!({ "namespace": "shop", "name": "web", "annotations": { OPT_IN: null } });
+    let text = call(&state, "update_deployment", args).await.unwrap();
+    assert!(split(&text).1.is_empty(), "no plugin events: {text}");
+    let writes = sent(&kube, "PATCH", WEB, false);
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    assert_eq!(
+        writes[0]["metadata"]["annotations"].get(OPT_IN),
+        Some(&Value::Null)
+    );
+    let stored = cluster.stored();
+    assert_eq!(stored["metadata"]["annotations"], json!({ "team": "shop" }));
+    assert_eq!(plugin_effects(&stored), no_effects());
+}
+
+/// An `update_deployment` of only `pod_annotations` is accepted, with or
+/// without plugins, and changes the pod template's annotations, not the
+/// Deployment's.
+#[tokio::test]
+async fn an_mcp_update_of_only_pod_annotations_is_accepted() {
+    for plugins in [vec![], vec![opt_in_vault()]] {
+        let loaded = !plugins.is_empty();
+        let cluster = Cluster::with(annotated_web(json!({ "team": "shop" })));
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), plugins, Some(cluster.kube().client())).await;
+        let args = json!({
+            "namespace": "shop",
+            "name": "web",
+            "pod_annotations": { "prometheus.io/scrape": "true" },
+        });
+        call(&state, "update_deployment", args)
+            .await
+            .unwrap_or_else(|e| panic!("plugins loaded: {loaded}: {e}"));
+        let stored = cluster.stored();
+        assert_eq!(
+            stored["spec"]["template"]["metadata"]["annotations"]["prometheus.io/scrape"], "true",
+            "plugins loaded: {loaded}"
+        );
+        assert_eq!(stored["metadata"]["annotations"], json!({ "team": "shop" }));
+    }
+}
+
+/// MCP `update_deployment` refuses changes to deckwatch's bookkeeping
+/// annotations as the REST update does, with the same check, before mcp-k8s
+/// runs, with or without plugins. One sent back with the value it has is no
+/// change.
+#[tokio::test]
+async fn an_mcp_update_refuses_bookkeeping_annotations() {
+    let before = annotated_web(json!({ "deckwatch.plugin-env/vault": "FROM_PLUGIN" }));
+    for plugins in [vec![], vec![opt_in_vault()]] {
+        let loaded = !plugins.is_empty();
+        let cluster = Cluster::with(before.clone());
+        let kube = cluster.kube();
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), plugins, Some(kube.client())).await;
+
+        for (annotations, refused) in [
+            (
+                json!({ OPT_IN: "true", "deckwatch.plugin-env/vault": null }),
+                "annotation deckwatch.plugin-env/vault is",
+            ),
+            (
+                json!({ "deckwatch.plugin-sa/vault": "admin", "team": "shop" }),
+                "annotation deckwatch.plugin-sa/vault is",
+            ),
+        ] {
+            let args = json!({ "namespace": "shop", "name": "web", "annotations": annotations });
+            let error = call(&state, "update_deployment", args).await.unwrap_err();
+            assert!(
+                error.starts_with(refused),
+                "plugins loaded: {loaded}: {error}"
+            );
+            assert!(
+                error.ends_with("can't be changed here; leave it out of `annotations`"),
+                "{error}"
+            );
+        }
+        // Nothing but reading the Deployment.
+        let methods: Vec<String> = kube.requests().into_iter().map(|r| r.method).collect();
+        assert!(methods.iter().all(|m| m == "GET"), "{methods:?}");
+        assert_eq!(cluster.stored(), before);
+
+        let args = json!({
+            "namespace": "shop",
+            "name": "web",
+            "annotations": { "deckwatch.plugin-env/vault": "FROM_PLUGIN", "team": "shop" },
+        });
+        call(&state, "update_deployment", args)
+            .await
+            .unwrap_or_else(|e| panic!("plugins loaded: {loaded}: {e}"));
+        assert_eq!(
+            cluster.stored()["metadata"]["annotations"],
+            json!({ "deckwatch.plugin-env/vault": "FROM_PLUGIN", "team": "shop" })
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The tool definition
 // ---------------------------------------------------------------------------
+
+/// Deckwatch's `update_deployment` lists `annotations`, the Deployment's own
+/// (a null removes a key), naming the bookkeeping annotations it refuses, and
+/// `pod_annotations`, the pod template's.
+#[test]
+fn update_deployment_lists_annotations_and_pod_annotations() {
+    let served = served_tool_definitions()
+        .into_iter()
+        .find(|t| t["name"] == "update_deployment")
+        .expect("update_deployment is served");
+    let props = &served["inputSchema"]["properties"];
+    let annotations = &props["annotations"];
+    assert_eq!(
+        annotations["additionalProperties"]["type"],
+        json!(["string", "null"])
+    );
+    let description = annotations["description"].as_str().unwrap();
+    assert!(
+        description.contains("on the Deployment itself (metadata.annotations)"),
+        "{description}"
+    );
+    assert!(
+        description.contains(&deployments::bookkeeping_annotations_list()),
+        "{description}"
+    );
+    let pod = props["pod_annotations"]["description"].as_str().unwrap();
+    assert!(
+        pod.contains("pod template (spec.template.metadata.annotations)"),
+        "{pod}"
+    );
+}
 
 /// Deckwatch serves `create_deployment` with mcp-k8s's definition, so audit
 /// rows record its arguments as mcp-k8s declares them.
