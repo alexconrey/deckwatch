@@ -1256,7 +1256,7 @@ async fn bookkeeping_annotations_are_refused() {
     let state = test_state(dir.path(), vec![opt_in_vault()], Some(kube.client())).await;
 
     let refused = |result: Result<deployments::DeploymentWriteResponse, crate::error::AppError>| {
-        let error = result.err().expect("refused");
+        let error = result.expect_err("refused");
         let message = error.to_string();
         assert_eq!(
             error.into_response().status(),
