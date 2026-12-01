@@ -571,7 +571,7 @@ repository's `dashboards/` directory do. Their MCP panels read the
 OpenTelemetry histogram `mcp.server.operation.duration`, one observation per
 MCP request, which deckwatch exports over OTLP for its own tools and the
 mcp-k8s tools alike (see
-[TRACING.md](TRACING.md#105-mcp-requests)). One series covers every tool
+[TRACING.md](TRACING.md#105-mcp-requests)). One metric covers every tool
 call, so nothing is counted twice or missed.
 
 **1. Send deckwatch's metrics to Prometheus.** Prometheus 3 accepts OTLP when
