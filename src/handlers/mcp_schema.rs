@@ -28,9 +28,15 @@ use std::sync::OnceLock;
 use serde_json::{Map, Value};
 
 /// mcp-k8s tools deckwatch serves with its own handler but whose arguments
-/// mcp-k8s also reads: `update_deployment` forwards fields deckwatch's schema
-/// doesn't list, `exec_pod` takes `name` for `pod_name`, and so on.
-pub const UNCHECKED: &[&str] = &["update_deployment", "apply_manifest", "exec_pod"];
+/// mcp-k8s also reads: `create_deployment` hands them all to mcp-k8s,
+/// `update_deployment` forwards fields deckwatch's schema doesn't list,
+/// `exec_pod` takes `name` for `pod_name`, and so on.
+pub const UNCHECKED: &[&str] = &[
+    "create_deployment",
+    "update_deployment",
+    "apply_manifest",
+    "exec_pod",
+];
 
 /// Arguments a tool refuses on purpose, and why: the error says so. None of
 /// them are in the tool's schema, so [`check`] is what refuses them; the

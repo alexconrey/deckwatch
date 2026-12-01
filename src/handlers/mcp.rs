@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{Instrument, Span};
 
 use super::mcp_audit;
+use super::mcp_deployments;
 use super::mcp_guardrails;
 use super::mcp_schema;
 use super::mcp_telemetry::{self, DeckwatchTool, RequestContext};
@@ -391,11 +392,21 @@ fn exec_pod_tool_definition() -> serde_json::Value {
 pub(super) fn served_tool_definitions() -> Vec<serde_json::Value> {
     let mut tools = native_tool_definitions();
     tools.extend([
+        create_deployment_tool_definition(),
         enhanced_update_deployment_tool_definition(),
         apply_manifest_tool_definition(),
         exec_pod_tool_definition(),
     ]);
     tools
+}
+
+/// `create_deployment` is mcp-k8s's: deckwatch serves it to run plugins,
+/// with the same definition.
+fn create_deployment_tool_definition() -> serde_json::Value {
+    mcp_k8s::resources::deployment::tool_definitions()
+        .into_iter()
+        .find(|tool| tool["name"] == "create_deployment")
+        .unwrap_or_default()
 }
 
 /// The definitions of deckwatch's native tools: every tool it serves itself
@@ -1354,7 +1365,9 @@ async fn dispatch_deckwatch_tool(
         "deprovision_resource" => tool_deprovision_resource(state, args).await,
         "refresh_resource" => tool_refresh_resource(state, args).await,
         "submit_agent_feedback" => tool_submit_agent_feedback(state, args).await,
-        // Intercept update_deployment to add service_account support.
+        // Intercept create_deployment and update_deployment to run plugins
+        // (and, on update, to add service_account support).
+        "create_deployment" => tool_mcp_create_deployment(state, args).await,
         "update_deployment" => tool_mcp_update_deployment(state, args).await,
         // Intercept apply_manifest to accept YAML or JSON (upstream only handles JSON).
         "apply_manifest" => tool_mcp_apply_manifest(state, args).await,
@@ -1743,7 +1756,9 @@ async fn tool_create_application(
     .await
     .map_err(|e| format!("{e}"))?;
 
-    let (_status, Json(detail)) = result;
+    // The plugins ran on the starter Deployment, if there is one.
+    let (_status, Json(created)) = result;
+    let (detail, plugin_events) = (created.application, created.plugin_events);
 
     if let Some(host) = args["ingress_host"].as_str() {
         let template = args["ingress_template"].as_str().map(|s| s.to_string());
@@ -1769,7 +1784,8 @@ async fn tool_create_application(
         .await;
     }
 
-    serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())
+    let text = serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())?;
+    Ok(with_plugin_output(text, &plugin_events))
 }
 
 async fn tool_configure_gitops(
@@ -2832,7 +2848,10 @@ fn validated_env_var(e: &crate::plugins::EnvVarSpec) -> serde_json::Value {
 
 /// Append what plugins reported to a tool result, inside the untrusted-content
 /// fence. Plugin text never goes into the JSON part of a result.
-fn with_plugin_output(text: String, events: &[crate::plugin_events::PluginEventReport]) -> String {
+pub(super) fn with_plugin_output(
+    text: String,
+    events: &[crate::plugin_events::PluginEventReport],
+) -> String {
     if events.is_empty() {
         return text;
     }
@@ -3024,6 +3043,19 @@ async fn mcp_k8s_tool(
         .unwrap_or_else(|| Err(format!("unknown tool: {tool_name}")))
 }
 
+/// mcp-k8s's `create_deployment`, with deckwatch's plugin step when any
+/// plugin is loaded (see `mcp_deployments`).
+async fn tool_mcp_create_deployment(
+    state: &AppState,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    if state.plugins.read().await.is_empty() {
+        return mcp_k8s_tool(state, "create_deployment", args).await;
+    }
+    let perms = current_mcp_permissions(state).await;
+    mcp_deployments::create(state, &perms, args).await
+}
+
 async fn tool_mcp_update_deployment(
     state: &AppState,
     args: &serde_json::Value,
@@ -3047,13 +3079,6 @@ async fn tool_mcp_update_deployment(
         || args.get("readiness_probe").is_some()
         || args.get("startup_probe").is_some();
 
-    let result = if has_other_updates {
-        // Let mcp-k8s handle the standard fields; extra keys are ignored.
-        Some(mcp_k8s_tool(state, "update_deployment", args).await?)
-    } else {
-        None
-    };
-
     if service_account.is_none() && !has_other_updates {
         return Err(
             "At least one field must be provided: image, replicas, env, env_from, command, \
@@ -3062,6 +3087,30 @@ async fn tool_mcp_update_deployment(
                 .to_string(),
         );
     }
+
+    // With plugins loaded, the update is one write with the plugins' changes
+    // added: through mcp-k8s's checks, which take `service_account` as its
+    // service_account_name, or, for a ServiceAccount alone, deckwatch's own
+    // patch, as below.
+    if !state.plugins.read().await.is_empty() {
+        let perms = current_mcp_permissions(state).await;
+        let update = match &service_account {
+            Some(sa) if !has_other_updates => mcp_deployments::Update::ServiceAccount {
+                namespace: ns,
+                name,
+                service_account: sa,
+            },
+            _ => mcp_deployments::Update::McpK8s(args),
+        };
+        return mcp_deployments::update(state, &perms, update).await;
+    }
+
+    let result = if has_other_updates {
+        // Let mcp-k8s handle the standard fields; extra keys are ignored.
+        Some(mcp_k8s_tool(state, "update_deployment", args).await?)
+    } else {
+        None
+    };
 
     // Patch serviceAccountName if requested.
     if let Some(ref sa) = service_account {
@@ -3599,3 +3648,7 @@ mod validate_plugin_tests;
 #[cfg(test)]
 #[path = "mcp_guardrail_tool_tests.rs"]
 mod guardrail_tool_tests;
+
+#[cfg(test)]
+#[path = "mcp_deployment_plugins_tests.rs"]
+mod deployment_plugins_tests;

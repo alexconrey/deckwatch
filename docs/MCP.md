@@ -303,6 +303,13 @@ applying the object with `apply_manifest`. mcp-k8s's per-resource action
 switches (its read-only mode) aren't exposed either: every action is
 allowed.
 
+`create_deployment` and `update_deployment` also run deckwatch's
+[plugins](PLUGINS.md#which-writes-run-plugins), after these checks: a call
+they refuse runs no plugin, and what the plugins add to the Deployment is
+checked too, before the one write. (The plugins also run on the starter
+Deployment of `create_application`, one of deckwatch's own tools, which these
+checks don't cover; see below.)
+
 ### When a call is refused
 
 The call returns an error (JSON-RPC code `-32000`, as for every tool error;
@@ -334,7 +341,8 @@ asks for a raw manifest to be applied.
   and refusing pods with node-level access) don't apply to it yet.
 - **`update_deployment` with only `service_account`.** Deckwatch's
   `update_deployment` hands every other field to mcp-k8s, which checks the
-  result; a `service_account`-only update sets `serviceAccountName` itself.
+  result; a `service_account`-only update sets `serviceAccountName` itself
+  (with the plugins' changes, when plugins are loaded).
 - **Kubernetes RBAC is the hard boundary.** The guardrails keep the
   agent-facing tools within sensible limits; they don't replace the RBAC of
   deckwatch's service account, Pod Security Admission or an admission policy
@@ -354,9 +362,9 @@ using Streamable HTTP transport:
   declare, a missing required argument, or a value of the wrong type or
   outside its allowed values is refused with an error naming it (`null` counts
   as leaving an optional argument out). The mcp-k8s tools, including the
-  three deckwatch replaces (`update_deployment`, `apply_manifest`,
-  `exec_pod`), aren't checked this way; mcp-k8s's typed workload, Service and
-  Ingress tools refuse unknown arguments themselves.
+  four deckwatch serves itself (`create_deployment`, `update_deployment`,
+  `apply_manifest`, `exec_pod`), aren't checked this way; mcp-k8s's typed
+  workload, Service and Ingress tools refuse unknown arguments themselves.
 - **Tools offered:** `tools/list` offers the tools deckwatch serves under the
   current [guardrail settings](#guardrails), each once (`apply_manifest` only
   while it is on). mcp-k8s's multi-cluster tools (`list_clusters`,
