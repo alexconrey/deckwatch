@@ -158,10 +158,12 @@ async fn discover_example() {
     assert_complete(result);
     assert_cache(result, 60_000, "private");
     assert_eq!(result["supportedVersions"], json!([LATEST, "2025-11-25"]));
-    // The core capabilities, and an extensions object even without any.
+    // The core capabilities, resources, and the Skills extension.
     assert_eq!(
         result["capabilities"],
-        json!({"tools": {}, "prompts": {}, "extensions": {}})
+        json!({"tools": {}, "prompts": {}, "resources": {}, "extensions": {
+            "io.modelcontextprotocol/skills": {"directoryRead": true}
+        }})
     );
     // The same instructions as initialize.
     let (_, _, init) = post(
@@ -286,10 +288,6 @@ async fn removed_and_unknown_methods_are_method_not_found() {
         "resources/unsubscribe",
         "subscriptions/listen",
         "notifications/initialized",
-        // deckwatch doesn't declare resources.
-        "resources/list",
-        "resources/read",
-        "skills/list",
         "unknown/method",
     ] {
         let (status, resp) = post_modern(&state, json!(500), method, json!({})).await;
@@ -699,6 +697,162 @@ async fn extensions_plug_into_discover_and_dispatch() {
     assert_eq!(resp["error"]["code"], -32601);
 }
 
+/// `sha256:<hex>` of `text`, as skill manifests write digests.
+fn digest(text: &str) -> String {
+    format!("sha256:{}", crate::plugins::sha256_hex(text.as_bytes()))
+}
+
+/// The Skills extension's flow over the real handler: list the skills, get
+/// one, load and verify its `SKILL.md` against the manifest, browse a
+/// directory, read a supporting file, and the errors.
+#[tokio::test]
+async fn skills_over_2026_07_28() {
+    let (_dir, state) = state().await;
+    let (status, list) = post_modern(&state, json!(1), "skills/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let result = &list["result"];
+    assert_complete(result);
+    assert_cache(result, 60_000, "private");
+    let skills = result["skills"].as_array().unwrap();
+    let names: Vec<&str> = skills
+        .iter()
+        .map(|s| s["frontmatter"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "app-status",
+            "deploy-app",
+            "gitops-builds",
+            "safe-rollout",
+            "troubleshoot-app"
+        ]
+    );
+    for skill in skills {
+        assert!(skill["frontmatter"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Use when"));
+    }
+
+    // An entry has the complete manifest, digests of the bytes served.
+    let deploy = skills
+        .iter()
+        .find(|s| s["uri"] == "skill://deploy-app/SKILL.md")
+        .unwrap();
+    let deploy_md = include_str!("../../skills/deploy-app/SKILL.md");
+    assert_eq!(
+        deploy["resources"],
+        json!([{"uri": "skill://deploy-app/SKILL.md", "digest": digest(deploy_md), "size": deploy_md.len()}])
+    );
+    let (status, got) = post_modern(
+        &state,
+        json!(2),
+        "skills/get",
+        json!({"uri": "skill://deploy-app/SKILL.md"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["result"]["skill"], *deploy);
+    assert_complete(&got["result"]);
+
+    // Load it: the bytes match the manifest.
+    let (status, read) = post_modern(
+        &state,
+        json!(3),
+        "resources/read",
+        json!({"uri": "skill://deploy-app/SKILL.md"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let content = &read["result"]["contents"][0];
+    assert_eq!(content["mimeType"], "text/markdown");
+    let text = content["text"].as_str().unwrap();
+    assert_eq!(
+        digest(text),
+        deploy["resources"][0]["digest"].as_str().unwrap()
+    );
+    assert_cache(&read["result"], 60_000, "private");
+
+    // Browse a skill's directory and read a supporting file.
+    let (_, dir) = post_modern(
+        &state,
+        json!(4),
+        "resources/directory/read",
+        json!({"uri": "skill://gitops-builds"}),
+    )
+    .await;
+    let children: Vec<(&str, &str)> = dir["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap(), r["mimeType"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        children,
+        [
+            ("SKILL.md", "text/markdown"),
+            ("references", "inode/directory")
+        ]
+    );
+    let (_, file) = post_modern(
+        &state,
+        json!(5),
+        "resources/read",
+        json!({"uri": "skill://gitops-builds/references/build-failures.md"}),
+    )
+    .await;
+    assert_eq!(
+        file["result"]["contents"][0]["text"],
+        include_str!("../../skills/gitops-builds/references/build-failures.md")
+    );
+
+    // mcp-k8s's safe-rollout, as the library bundles it.
+    let safe = skills
+        .iter()
+        .find(|s| s["frontmatter"]["name"] == "safe-rollout")
+        .unwrap();
+    assert_eq!(safe["uri"], "skill://safe-rollout/SKILL.md");
+
+    // resources/list: each skill's SKILL.md; no resource templates.
+    let (_, resources) = post_modern(&state, json!(6), "resources/list", json!({})).await;
+    let uris: Vec<&str> = resources["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(uris.len(), 5);
+    assert!(
+        uris.contains(&"skill://troubleshoot-app/SKILL.md"),
+        "{uris:?}"
+    );
+    assert_cache(&resources["result"], 60_000, "private");
+    let (_, templates) = post_modern(&state, json!(7), "resources/templates/list", json!({})).await;
+    assert_eq!(templates["result"]["resourceTemplates"], json!([]));
+    assert_cache(&templates["result"], 300_000, "public");
+
+    // Errors: an unknown skill or file is invalid params, with the URI.
+    for (method, uri) in [
+        ("skills/get", "skill://troubleshoot-workload/SKILL.md"),
+        ("resources/read", "skill://deploy-app/missing.md"),
+        ("resources/read", "file:///etc/hosts"),
+        ("resources/directory/read", "skill://deploy-app/SKILL.md"),
+    ] {
+        let (status, resp) = post_modern(&state, json!(8), method, json!({"uri": uri})).await;
+        assert_eq!(status, StatusCode::OK, "{method} {uri}");
+        assert_eq!(resp["error"]["code"], -32602, "{method} {uri}: {resp}");
+        assert_eq!(resp["error"]["data"]["uri"], uri, "{method} {uri}");
+    }
+    let (_, resp) = post_modern(&state, json!(9), "resources/read", json!({})).await;
+    assert_eq!(resp["error"]["code"], -32602);
+
+    // 2025-11-25 clients don't see skills.
+    let (status, _, resp) = post(&state, &[], legacy(json!(10), "skills/list", json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(resp["error"]["code"], -32601);
+}
+
 #[test]
 fn a_tool_error_result_counts_as_a_failed_request() {
     let request: JsonRpcRequest =
@@ -717,8 +871,9 @@ fn a_tool_error_result_counts_as_a_failed_request() {
 // --- 2025-11-25: unchanged --------------------------------------------------
 
 /// The `initialize` result, pinned: what deckwatch answered before
-/// 2026-07-28 support. No extensions, no `resources`, no 2026-07-28 fields,
-/// and a session.
+/// 2026-07-28 support, with the instructions that point at the skills. No
+/// extensions, no `resources` (skills are 2026-07-28 only), no 2026-07-28
+/// fields, and a session.
 #[tokio::test]
 async fn initialize_is_unchanged() {
     let (_dir, state) = state().await;
@@ -747,20 +902,12 @@ async fn initialize_is_unchanged() {
         headers[axum::http::header::CONTENT_TYPE],
         "application/json"
     );
+    // The steering instructions (rules, skill pointers, Kubernetes tool
+    // guidance), the same as server/discover's.
     let instructions = [
-        "Before recommending CPU or memory limit increases for any deployment, \
-         always check actual resource utilization first using the get_metrics tool. \
-         Do not recommend increases based on deployment config alone.",
-        "When configuring GitOps (set_gitops), always use HTTPS repository URLs. \
-         Do not use SSH URLs (git@). HTTPS is required for credential-based auth \
-         in this environment.",
-        "Secrets are namespace-scoped. Do not reference or reuse secrets from other \
-         namespaces. If an application needs third-party API credentials, it must have \
-         its own secret in its own namespace.",
-        "When the AWS RDS plugin is enabled for an application, do not add IRSA annotations \
-         (eks.amazonaws.com/role-arn) to service accounts manually. The plugin manages \
-         service account creation and annotation automatically via provision_resource.",
-        mcp_k8s::mcp::SERVER_INSTRUCTIONS,
+        crate::handlers::mcp_skills::RULES,
+        crate::handlers::mcp_skills::SKILL_POINTERS,
+        crate::handlers::mcp_skills::KUBERNETES_TOOLS,
     ]
     .join("\n\n");
     assert_eq!(
