@@ -93,7 +93,7 @@ Deckwatch exposes the following MCP tools:
 
 | Tool | Description | Parameters |
 |------|-------------|------------|
-| `get_pod_logs` | Fetch pod log history | `namespace`, `pod_name`, `tail_lines` (optional), `container` (optional) |
+| `get_pod_logs` | Fetch pod log history | `namespace`, `pod_name`, `tail_lines` (optional), `container` (optional), `previous` (optional: the container's previous, terminated instance, e.g. in `CrashLoopBackOff`) |
 | `get_build_logs` | Fetch logs from a GitOps build Job | `namespace`, `job_name` |
 
 ### GitOps & Metrics
@@ -128,7 +128,8 @@ Deckwatch exposes the following MCP tools:
 
 Claude Code will:
 1. Call `get_deployment` to see the deployment status and conditions
-2. Call `get_pod_logs` to read the crash logs
+2. Call `get_pod_logs` to read the crash logs (`previous: true` for the
+   instance that crashed)
 3. Call `get_events` to see recent events (image pull failures, OOM kills, etc.)
 4. Read your local source code to correlate the error with recent changes
 5. Suggest a fix with full context
@@ -312,10 +313,11 @@ checks don't cover; see below.)
 
 ### When a call is refused
 
-The call returns an error (JSON-RPC code `-32000`, as for every tool error;
-mcp-k8s 0.7 returns MCP `isError` results instead, which deckwatch doesn't
-yet) that names the rule. mcp-k8s names its own server's flag and setting;
-deckwatch adds the setting to change on deckwatch:
+The call fails with a message that names the rule: on protocol revision
+2025-11-25, a JSON-RPC error (code `-32000`, as for every tool error); on
+2026-07-28, a result with `isError: true` (see
+[Protocol Details](#protocol-details)). mcp-k8s names its own server's flag
+and setting; deckwatch adds the setting to change on deckwatch:
 
 ```
 rejected by the mcp-k8s workload policy (1 violation):
@@ -324,9 +326,10 @@ These guardrails apply to every typed tool and the custom resource tools. Don't 
 On deckwatch, an admin sets these guardrails in Settings → MCP Tuning → Kubernetes tool guardrails (mcp_tuning.guardrails), not with the mcp-k8s server flags above: allow_load_balancer is an exception to add (mcp_tuning.guardrails.exceptions).
 ```
 
-The `initialize` instructions tell agents to report a refusal to the user
-rather than work around it, and to use `apply_manifest` only when the user
-asks for a raw manifest to be applied.
+The server instructions (in the `initialize` and `server/discover` results)
+tell agents to report a refusal to the user rather than work around it, and
+to use `apply_manifest` only when the user asks for a raw manifest to be
+applied.
 
 ### What the guardrails don't cover
 
@@ -350,13 +353,23 @@ asks for a raw manifest to be applied.
 
 ## Protocol Details
 
-Deckwatch implements the [MCP 2025-11-25 specification](https://modelcontextprotocol.io/specification/2025-11-25)
-using Streamable HTTP transport:
+Deckwatch serves two MCP protocol revisions side by side, on one endpoint,
+using Streamable HTTP:
 
-- **Endpoint:** `POST /mcp`
+| Revision | How a client uses it | State |
+|---|---|---|
+| [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) | Every request carries its protocol version, client capabilities and client info in `params._meta`. No handshake. | None: each request stands alone |
+| [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25) | An `initialize` handshake first. | A session, for labelling requests only |
+
+Clients don't configure anything: deckwatch decides per request. A request
+whose `params._meta` has `io.modelcontextprotocol/protocolVersion` is a
+2026-07-28 request; everything else, `initialize` included, is served per
+2025-11-25 exactly as before deckwatch supported 2026-07-28.
+
+- **Endpoint:** `POST /mcp` (`GET` and `DELETE` get `405 Method Not Allowed`:
+  there is no standalone stream)
 - **Protocol:** JSON-RPC 2.0
 - **Content-Type:** `application/json`
-- **Methods:** `initialize`, `notifications/initialized`, `tools/list`, `tools/call`
 - **Arguments:** deckwatch's own tools check a call's `arguments` against the
   tool's `inputSchema` before running it. An argument the schema doesn't
   declare, a missing required argument, or a value of the wrong type or
@@ -367,10 +380,70 @@ using Streamable HTTP transport:
   workload, Service and Ingress tools refuse unknown arguments themselves.
 - **Tools offered:** `tools/list` offers the tools deckwatch serves under the
   current [guardrail settings](#guardrails), each once (`apply_manifest` only
-  while it is on). mcp-k8s's multi-cluster tools (`list_clusters`,
-  `switch_cluster`, `get_active_cluster`) aren't offered: only the standalone
-  mcp-k8s server serves them, and a deckwatch instance manages the cluster it
-  runs in.
+  while it is on), in the same order on both revisions. mcp-k8s's
+  multi-cluster tools (`list_clusters`, `switch_cluster`,
+  `get_active_cluster`) aren't offered: only the standalone mcp-k8s server
+  serves them, and a deckwatch instance manages the cluster it runs in.
+- **Instructions:** the server instructions (the essential rules, mcp-k8s's
+  guidance, and your [MCP Tuning](#mcp-tuning--org-specific-guidance) global
+  guidance) are the same on both revisions: in the `initialize` result and in
+  the `server/discover` result.
+
+### 2026-07-28
+
+| Method | Result | Caching hints |
+|---|---|---|
+| `server/discover` | `supportedVersions` (`2026-07-28`, `2025-11-25`), `capabilities` (`tools`, `prompts`, and an `extensions` object), `instructions` | `ttlMs: 60000`, `private` |
+| `tools/list` | The same tools as on 2025-11-25 | `ttlMs: 60000`, `private` |
+| `tools/call` | A tool that runs and fails, or that a guardrail refuses, is a result with `isError: true` and the message as its text, so the agent sees why | none |
+| `prompts/list`, `prompts/get` | The two prompts | `prompts/list`: `ttlMs: 300000`, `public` |
+
+Every result has `resultType: "complete"` and deckwatch's name and version
+under `_meta["io.modelcontextprotocol/serverInfo"]`. `server/discover` and
+`tools/list` depend on the settings (the instructions, the guardrails and the
+MCP Tuning hints), so clients may reuse them for a minute and only for
+themselves; the prompts change only with deckwatch's version.
+
+`initialize`, `ping`, `logging/setLevel`, `resources/subscribe`,
+`resources/unsubscribe` and `subscriptions/listen` don't exist in this
+revision: they're method not found, like any unknown method. Deckwatch sends
+no change notifications, and doesn't declare `resources`. No MCP extension is
+declared yet.
+
+**Errors:**
+
+| Situation | Code | HTTP status |
+|---|---|---|
+| `_meta` missing `io.modelcontextprotocol/clientCapabilities`, or malformed; an `MCP-Protocol-Version` header naming 2026-07-28 on a request without `_meta`; `server/discover` without `_meta` | `-32602` | `400` |
+| A protocol version deckwatch doesn't serve this way, including `2025-11-25` (reached through `initialize`) | `-32022` `UnsupportedProtocolVersion`, `data: {"supported": ["2026-07-28", "2025-11-25"], "requested": ...}` | `400` |
+| A missing, repeated, malformed or disagreeing `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name` header | `-32020` `HeaderMismatch` | `400` |
+| Unknown method | `-32601` | `404` |
+| Unknown tool or prompt | `-32602` | `200` |
+
+**Headers:** every 2026-07-28 request carries `MCP-Protocol-Version` (equal
+to its `_meta` version) and `Mcp-Method` (equal to `method`); `tools/call`
+and `prompts/get` also carry `Mcp-Name` (`params.name`), plain or
+Base64-encoded (`=?base64?...?=`). Header names are case-insensitive, values
+aren't. A proxy in front of deckwatch must pass these headers through.
+Deckwatch sends no CORS headers: non-browser clients and same-origin pages
+can send them, and a request a browser marks as coming from another site is
+refused with `403`, as on every other endpoint.
+
+**No sessions:** deckwatch issues no `Mcp-Session-Id` on this revision and
+ignores one a client sends. Each request's `_meta` names its client, which
+labels its telemetry and audit rows.
+
+**Notifications** carrying 2026-07-28 `_meta`, or sent with a 2026-07-28
+`MCP-Protocol-Version` header, get `202 Accepted` with no body, and are
+dropped.
+
+### 2025-11-25
+
+Unchanged: `initialize`, `notifications/initialized`, `ping`, `tools/list`,
+`tools/call`, `prompts/list` and `prompts/get`. Tool errors are JSON-RPC
+errors (`-32000`), every response is HTTP `200`, and the
+`MCP-Protocol-Version` header isn't checked.
+
 - **Sessions:** a successful `initialize` returns an `Mcp-Session-Id` header,
   which clients send back on later requests. Deckwatch only uses it to label
   those requests with the name and version the client gave in `initialize`
@@ -381,6 +454,23 @@ using Streamable HTTP transport:
 ### Testing with curl
 
 ```bash
+# Discover the server (2026-07-28)
+curl -X POST http://localhost:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: server/discover' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+
+# Call a tool (2026-07-28): Mcp-Name names the tool
+curl -X POST http://localhost:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: list_namespaces' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_namespaces","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+
+# The 2025-11-25 requests below need no headers.
+
 # Initialize
 curl -X POST http://localhost:8080/mcp \
   -H 'Content-Type: application/json' \
@@ -646,12 +736,13 @@ The tables and the pie chart count calls over the dashboard's time range.
 deckwatch's Prometheus `/metrics` still has its own MCP counters:
 `deckwatch_mcp_tool_calls_total{tool,status}` counts the calls deckwatch serves
 itself (and calls a guardrail refused, as `status="denied"`), and
-`deckwatch_mcp_requests_total{method,status}` labels methods outside the MCP
-specification as `_OTHER`. `/metrics` also shows the counters the mcp-k8s
-library keeps for the calls it runs (`mcp_k8s_tool_calls_total` and
-`mcp_k8s_tool_call_duration_seconds`). mcp-k8s 0.7 deprecated those, along with
-the standalone server's `mcp_requests_total`, and 0.8 removes them, so nothing
-in deckwatch reads them: use the OTLP histogram.
+`deckwatch_mcp_requests_total{method,status}` counts requests on both protocol
+revisions (a tool that fails counts as `error` on either), with methods
+outside the MCP specification labelled `_OTHER`. The counters the mcp-k8s
+library kept for the calls it runs (`mcp_k8s_tool_calls_total` and
+`mcp_k8s_tool_call_duration_seconds`) are gone from `/metrics`: mcp-k8s 0.7
+deprecated them, along with the standalone server's `mcp_requests_total`, and
+0.8 removed them. Use the OTLP histogram, which counts every call once.
 
 ---
 
@@ -675,7 +766,7 @@ The same page holds the Kubernetes tool [guardrails](#guardrails).
 
 | Group | When it fires |
 |---|---|
-| Global | Every MCP session (via `initialize` instructions) |
+| Global | Every MCP client (the server instructions: the `initialize` and `server/discover` results) |
 | Namespaces | Namespace creation, listing, application creation |
 | Deployments | Deployment CRUD, scaling, restarts |
 | Applications | Application creation, listing, restarts, scaling, templates |

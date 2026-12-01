@@ -28,6 +28,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
+use mcp_k8s::mcp::revision::RequestMeta;
 use mcp_k8s::telemetry::{self, semconv, ActionClass, ClientInfo, W3cTraceContext};
 use serde_json::Value;
 use tracing::Span;
@@ -329,9 +330,14 @@ pub struct Session {
 /// message.
 #[derive(Clone, Debug, Default)]
 pub struct RequestContext {
-    /// The session named by a known `Mcp-Session-Id` header.
+    /// The session named by a known `Mcp-Session-Id` header (2025-11-25
+    /// only).
     pub session: Option<Session>,
-    /// A valid `MCP-Protocol-Version` header.
+    /// The client a 2026-07-28 request describes in its own `_meta`
+    /// (self-reported: a label, never an identity).
+    pub meta_client: Option<ClientInfo>,
+    /// A valid `MCP-Protocol-Version` header, or a 2026-07-28 request's
+    /// `_meta` version.
     pub protocol_version: Option<String>,
     /// W3C trace context from the `traceparent` and `tracestate` headers.
     pub http_trace: Option<W3cTraceContext>,
@@ -351,6 +357,7 @@ impl RequestContext {
         });
         Self {
             session,
+            meta_client: None,
             protocol_version: header("mcp-protocol-version")
                 .filter(|v| telemetry::valid_protocol_version(v))
                 .map(str::to_string),
@@ -358,6 +365,24 @@ impl RequestContext {
                 .and_then(|tp| W3cTraceContext::from_parts(tp, header("tracestate"))),
             trace_id: None,
         }
+    }
+
+    /// Describe a 2026-07-28 request by its own `_meta`: its client and
+    /// protocol version, and no session (2026-07-28 has none, so an
+    /// `Mcp-Session-Id` header is ignored).
+    pub fn describe_modern(&mut self, meta: &RequestMeta) {
+        let client = ClientInfo::from_meta(meta);
+        self.session = None;
+        self.protocol_version = client.protocol_version.clone();
+        self.meta_client = Some(client);
+    }
+
+    /// The client the request comes from, as it describes itself: in its
+    /// `_meta` (2026-07-28), or in its session's `initialize` (2025-11-25).
+    pub fn client(&self) -> Option<&ClientInfo> {
+        self.meta_client
+            .as_ref()
+            .or(self.session.as_ref().map(|s| &s.client))
     }
 }
 
@@ -387,15 +412,17 @@ pub fn request_span(
     }
     span.record(semconv::NETWORK_TRANSPORT, "tcp");
     span.record(semconv::NETWORK_PROTOCOL_NAME, "http");
-    // initialize records the version it negotiates and the session it
-    // starts itself (each attribute may be recorded only once).
-    if method != "initialize" {
+    // The 2025-11-25 initialize records the version it negotiates and the
+    // session it starts itself (each attribute may be recorded only once).
+    if method != "initialize" || ctx.meta_client.is_some() {
         if let Some(version) = &ctx.protocol_version {
             span.record(semconv::MCP_PROTOCOL_VERSION, version.as_str());
         }
         if let Some(session) = &ctx.session {
             span.record(semconv::MCP_SESSION_ID, session.id.as_str());
-            session.client.record(&span);
+        }
+        if let Some(client) = ctx.client() {
+            client.record(&span);
         }
     }
     span

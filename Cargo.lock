@@ -3038,17 +3038,19 @@ checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
 
 [[package]]
 name = "mcp-k8s"
-version = "0.7.0"
-source = "git+https://github.com/alexconrey/mcp-k8s.git?tag=v0.7.0#b84d9cf6bca1a921c11a8e589d6f47278f87f419"
+version = "0.8.0"
+source = "git+https://github.com/alexconrey/mcp-k8s.git?tag=v0.8.0#2e6451b2c621586893f78df831b37a596adf7e59"
 dependencies = [
+ "base64 0.23.1",
  "futures",
  "http",
  "k8s-openapi",
  "kube",
- "metrics",
  "pem",
  "serde",
+ "serde-saphyr",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

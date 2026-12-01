@@ -1628,8 +1628,9 @@ components:
       type: object
       description: |
         MCP settings: guidance appended to tool descriptions (one string per
-        resource group, `global` in the `initialize` instructions), and the
-        guardrails of the Kubernetes tools.
+        resource group, `global` in the server instructions, which travel in
+        `initialize` and `server/discover`), and the guardrails of the
+        Kubernetes tools.
       properties:
         global: { type: string }
         namespaces: { type: string }

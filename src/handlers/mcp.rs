@@ -2,6 +2,8 @@
 //!
 //! Exposes deckwatch-specific tools (applications, GitOps, templates)
 //! alongside 160+ generic Kubernetes tools from the mcp-k8s upstream library.
+//! Serves protocol revisions 2026-07-28 and 2025-11-25 side by side
+//! (`handlers::mcp_revision` decides per request).
 //!
 //! Wire up: `POST /mcp` in the public API router.
 
@@ -9,19 +11,19 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::IntoResponse;
 use axum::Json;
 use mcp_k8s::telemetry::{
     self, semconv, ActionClass, ClientInfo, ToolCall, ToolCallSummary, W3cTraceContext,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-use serde::{Deserialize, Serialize};
 use tracing::{Instrument, Span};
 
 use super::mcp_audit;
 use super::mcp_deployments;
 use super::mcp_guardrails;
+use super::mcp_revision::{self, Reply, Route};
 use super::mcp_schema;
 use super::mcp_telemetry::{self, DeckwatchTool, RequestContext};
 use crate::audit;
@@ -35,41 +37,21 @@ use crate::state::AppState;
 use sea_orm::sea_query::{Expr, Func};
 
 // ---------------------------------------------------------------------------
-// JSON-RPC 2.0 types
+// JSON-RPC 2.0 types: the mcp-k8s library's, so errors keep their `data`
+// (the supported versions of an unsupported-protocol-version error, ...).
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-pub struct JsonRpcRequest {
-    #[allow(dead_code)]
-    pub jsonrpc: String,
-    pub id: Option<serde_json::Value>,
-    pub method: String,
-    #[serde(default)]
-    pub params: serde_json::Value,
-}
-
-#[derive(Serialize)]
-pub struct JsonRpcResponse {
-    pub jsonrpc: String,
-    pub id: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<JsonRpcError>,
-}
-
-#[derive(Serialize)]
-pub struct JsonRpcError {
-    pub code: i32,
-    pub message: String,
-}
+pub use mcp_k8s::mcp::{
+    error_response, error_response_with, method_not_found, success_response, JsonRpcError,
+    JsonRpcRequest, JsonRpcResponse,
+};
 
 // ---------------------------------------------------------------------------
 // Main handler
 // ---------------------------------------------------------------------------
 
-/// The MCP protocol version deckwatch implements.
-const PROTOCOL_VERSION: &str = "2025-11-25";
+/// The MCP protocol version the `initialize` handshake negotiates.
+const PROTOCOL_VERSION: &str = mcp_k8s::mcp::revision::LEGACY_PROTOCOL_VERSION;
 
 /// The prompts `prompts/list` offers.
 const PROMPTS: &[&str] = &["pre-deployment-check", "deployment-readiness-check"];
@@ -77,13 +59,23 @@ const PROMPTS: &[&str] = &["pre-deployment-check", "deployment-readiness-check"]
 /// `POST /mcp`. Each request runs in one SERVER span (see
 /// `handlers::mcp_telemetry`) and ends with one duration metric event and one
 /// log line.
+///
+/// A request whose `params._meta` carries its protocol version is served
+/// statelessly per 2026-07-28 (`mcp_revision::serve`); every other request,
+/// `initialize` included, exactly as before 2026-07-28 support.
 pub async fn handle_mcp(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
     let start = Instant::now();
+    // Decided before the span: a 2026-07-28 request describes its client
+    // and protocol version itself, and has no session.
+    let route = mcp_revision::route(&request, &headers);
     let mut ctx = RequestContext::from_headers(&headers);
+    if let Route::Modern(meta) = &route {
+        ctx.describe_modern(meta);
+    }
     let span = mcp_telemetry::request_span(
         &request.method,
         span_target(&request),
@@ -104,46 +96,61 @@ pub async fn handle_mcp(
     let request_span = span.clone();
 
     async move {
+        // A tools/call that's dispatched reports its request itself: through
+        // the ToolCall, or with finish_operation when no tool ran.
+        let tool_call_reported =
+            request.method == "tools/call" && matches!(route, Route::Legacy | Route::Modern(_));
         let mut session_id = None;
-        let response = match request.method.as_str() {
-            "notifications/initialized" => None,
-            "initialize" => {
-                let response = handle_initialize(&state, &request).await;
-                if response.error.is_none() {
-                    session_id = Some(start_session(&request, &request_span));
+        let reply = match route {
+            // 2025-11-25: exactly as before 2026-07-28 support.
+            Route::Legacy => Reply::legacy(match request.method.as_str() {
+                "notifications/initialized" => None,
+                "initialize" => {
+                    let response = handle_initialize(&state, &request).await;
+                    if response.error.is_none() {
+                        session_id = Some(start_session(&request, &request_span));
+                    }
+                    Some(response)
                 }
-                Some(response)
+                "ping" => Some(success_response(&request, serde_json::json!({}))),
+                "tools/list" => Some(handle_tools_list(&state, &request).await),
+                "tools/call" => Some(handle_tool_call_in(&state, &request, &ctx).await),
+                "prompts/list" => Some(handle_prompts_list(&request)),
+                "prompts/get" => Some(handle_prompts_get(&request)),
+                _ => Some(method_not_found(&request)),
+            }),
+            Route::Modern(meta) => {
+                let extensions = mcp_revision::extensions();
+                mcp_revision::serve(&state, &request, &meta, &ctx, &extensions).await
             }
-            "ping" => Some(success_response(&request, serde_json::json!({}))),
-            "tools/list" => Some(handle_tools_list(&state, &request).await),
-            "tools/call" => Some(handle_tool_call_in(&state, &request, &ctx).await),
-            "prompts/list" => Some(handle_prompts_list(&request)),
-            "prompts/get" => Some(handle_prompts_get(&request)),
-            _ => Some(method_not_found(&request)),
+            Route::Rejected(rejection) => Reply::rejected(&request, rejection),
+            Route::Drop => Reply::dropped(),
         };
 
-        let error = response.as_ref().and_then(|r| r.error.as_ref());
+        let error = reply.response.as_ref().and_then(|r| r.error.as_ref());
         if let Some(error) = error {
             telemetry::record_rpc_status(&request_span, i64::from(error.code));
         }
-        // handle_tool_call reports its request itself: through the ToolCall,
-        // or with finish_operation when no tool ran.
-        if request.method != "tools/call" {
+        if !tool_call_reported {
             let error_type = error.map(|e| e.code.to_string());
             telemetry::finish_operation(&request.method, start.elapsed(), error_type.as_deref());
         }
-        let status = if error.is_some() { "error" } else { "ok" };
+        let status = if reply.failed() { "error" } else { "ok" };
         crate::metrics::record_mcp_request(
             mcp_telemetry::metric_method(&request.method),
             status,
             start.elapsed().as_secs_f64(),
         );
 
-        let Some(response) = response else {
-            return StatusCode::OK.into_response();
+        let Some(response) = reply.response else {
+            return reply.status.into_response();
         };
-        let mut http =
-            ([(header::CONTENT_TYPE, "application/json")], Json(response)).into_response();
+        let mut http = (
+            reply.status,
+            [(header::CONTENT_TYPE, "application/json")],
+            Json(response),
+        )
+            .into_response();
         if let Some(value) = session_id.and_then(|id| HeaderValue::from_str(&id).ok()) {
             http.headers_mut()
                 .insert(mcp_telemetry::SESSION_HEADER, value);
@@ -192,15 +199,24 @@ fn start_session(request: &JsonRpcRequest, span: &Span) -> String {
 // ---------------------------------------------------------------------------
 
 async fn handle_initialize(state: &AppState, request: &JsonRpcRequest) -> JsonRpcResponse {
+    let mut result = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": mcp_revision::capabilities().to_initialize_json(),
+        "serverInfo": mcp_revision::server_info(),
+    });
+    if let Some(instructions) = server_instructions(state).await {
+        result["instructions"] = serde_json::Value::String(instructions);
+    }
+    success_response(request, result)
+}
+
+/// The server instructions: the `initialize` result's `instructions`
+/// (2025-11-25) and the `server/discover` result's (2026-07-28). Built from
+/// the settings on every call, so a change applies to the next request.
+pub(super) async fn server_instructions(state: &AppState) -> Option<String> {
     let loaded = settings::load_settings_from_db(state).await;
     let tuning = loaded.mcp_tuning;
     let agent_feedback_enabled = loaded.agent_feedback_enabled;
-
-    let mut result = serde_json::json!({
-        "protocolVersion": PROTOCOL_VERSION,
-        "capabilities": { "tools": {}, "prompts": {} },
-        "serverInfo": { "name": "deckwatch", "version": env!("CARGO_PKG_VERSION") }
-    });
 
     let mut instructions_parts: Vec<String> = Vec::new();
 
@@ -277,18 +293,17 @@ async fn handle_initialize(state: &AppState, request: &JsonRpcRequest) -> JsonRp
         );
     }
 
-    if !instructions_parts.is_empty() {
-        result["instructions"] = serde_json::Value::String(instructions_parts.join("\n\n"));
-    }
-
-    success_response(request, result)
+    (!instructions_parts.is_empty()).then(|| instructions_parts.join("\n\n"))
 }
 
 // ---------------------------------------------------------------------------
 // tools/list — upstream mcp-k8s tools + deckwatch-specific tools
 // ---------------------------------------------------------------------------
 
-async fn handle_tools_list(state: &AppState, request: &JsonRpcRequest) -> JsonRpcResponse {
+pub(super) async fn handle_tools_list(
+    state: &AppState,
+    request: &JsonRpcRequest,
+) -> JsonRpcResponse {
     let loaded = settings::load_settings_from_db(state).await;
     let tuning = loaded.mcp_tuning;
     let perms = mcp_permissions(&tuning);
@@ -1104,12 +1119,40 @@ async fn handle_tool_call(state: &AppState, request: &JsonRpcRequest) -> JsonRpc
     handle_tool_call_in(state, request, &RequestContext::default()).await
 }
 
-/// `tools/call`, with what the HTTP request said (session, trace id).
+/// `tools/call`, with what the HTTP request said (session, trace id). On
+/// 2025-11-25 a tool's failure, and an unknown tool, is a JSON-RPC error
+/// (`-32000`), as it has always been.
 async fn handle_tool_call_in(
     state: &AppState,
     request: &JsonRpcRequest,
     ctx: &RequestContext,
 ) -> JsonRpcResponse {
+    let result = run_tool_call(state, request, ctx)
+        .await
+        .unwrap_or_else(|| Err(unknown_tool(request)));
+    match result {
+        Ok(text) => success_response(
+            request,
+            serde_json::json!({ "content": [{ "type": "text", "text": text }] }),
+        ),
+        Err(e) => error_response(request, -32000, &e),
+    }
+}
+
+/// The error text for a `tools/call` naming a tool deckwatch doesn't serve.
+pub(super) fn unknown_tool(request: &JsonRpcRequest) -> String {
+    let tool_name = request.params["name"].as_str().unwrap_or("");
+    format!("Unknown tool: {tool_name}")
+}
+
+/// Run a `tools/call` (both revisions): the tool's output or error,
+/// sanitized and with deckwatch's setting hints, or `None` if no tool by
+/// that name ran (reported as an unknown tool).
+pub(super) async fn run_tool_call(
+    state: &AppState,
+    request: &JsonRpcRequest,
+    ctx: &RequestContext,
+) -> Option<Result<String, String>> {
     let params = &request.params;
     let tool_name = params["name"].as_str().unwrap_or("");
     let args = &params["arguments"];
@@ -1123,14 +1166,14 @@ async fn handle_tool_call_in(
     };
     // No tool ran, so nothing reported the request yet. The client's tool
     // name stays out of telemetry: it is unbounded input.
-    let result = result.unwrap_or_else(|| {
+    let Some(result) = result else {
         telemetry::finish_operation(
             semconv::TOOLS_CALL,
             start.elapsed(),
             Some(semconv::error_type::UNKNOWN_TOOL),
         );
-        Err(format!("Unknown tool: {tool_name}"))
-    });
+        return None;
+    };
 
     // Apply prompt-injection sanitization to pod log content before it is
     // embedded in the MCP response and potentially fed into an LLM context.
@@ -1146,15 +1189,7 @@ async fn handle_tool_call_in(
         result
     };
     // mcp-k8s's refusals name its server's flags; add the deckwatch setting.
-    let result = result.map_err(mcp_guardrails::with_setting_hint);
-
-    match result {
-        Ok(text) => success_response(
-            request,
-            serde_json::json!({ "content": [{ "type": "text", "text": text }] }),
-        ),
-        Err(e) => error_response(request, -32000, &e),
-    }
+    Some(result.map_err(mcp_guardrails::with_setting_hint))
 }
 
 /// `get_events` output inside the untrusted-content fence, one line per
@@ -1169,7 +1204,7 @@ fn fence_events(text: &str) -> String {
 
 tokio::task_local! {
     /// Set by [`mcp_k8s_tool`] when a deckwatch tool hands its call to
-    /// mcp-k8s, which counts it in its own Prometheus metrics.
+    /// mcp-k8s: `deckwatch_mcp_tool_calls_total` leaves the call out.
     static DELEGATED: Cell<bool>;
 }
 
@@ -1313,9 +1348,9 @@ async fn call_tool(
         });
     }
     // deckwatch_mcp_tool_calls_total counts the calls deckwatch served
-    // itself; mcp-k8s counts the ones it ran, including those a deckwatch
-    // tool handed to it, in its own Prometheus metrics. The duration metric
-    // reported through `call` covers every call.
+    // itself, as it always has. mcp-k8s counted the ones it ran in its own
+    // Prometheus metrics until 0.8 removed them. The duration metric
+    // reported through `call` (exported over OTLP) covers every call.
     if !delegated {
         let status = if result.is_ok() { "ok" } else { "error" };
         crate::metrics::record_mcp_tool_call(name, status, start.elapsed().as_secs_f64());
@@ -3029,8 +3064,7 @@ async fn tool_refresh_resource(
 // ── mcp-k8s tools deckwatch intercepts ──
 
 /// Hand a call of an intercepted tool to mcp-k8s. Inside
-/// [`call_tool`], mcp-k8s reports into the running `ToolCall` and
-/// counts the call in its own Prometheus metrics.
+/// [`call_tool`], mcp-k8s reports into the running `ToolCall`.
 async fn mcp_k8s_tool(
     state: &AppState,
     tool_name: &str,
@@ -3408,7 +3442,7 @@ async fn tool_submit_agent_feedback(
 // prompts/list + prompts/get
 // ---------------------------------------------------------------------------
 
-fn handle_prompts_list(request: &JsonRpcRequest) -> JsonRpcResponse {
+pub(super) fn handle_prompts_list(request: &JsonRpcRequest) -> JsonRpcResponse {
     success_response(
         request,
         serde_json::json!({
@@ -3431,7 +3465,7 @@ fn handle_prompts_list(request: &JsonRpcRequest) -> JsonRpcResponse {
     )
 }
 
-fn handle_prompts_get(request: &JsonRpcRequest) -> JsonRpcResponse {
+pub(super) fn handle_prompts_get(request: &JsonRpcRequest) -> JsonRpcResponse {
     let params = &request.params;
 
     let name = match params["name"].as_str() {
@@ -3590,39 +3624,6 @@ async fn tool_mcp_exec_pod(state: &AppState, args: &serde_json::Value) -> Result
 
     let _ = attached.join().await;
     Ok(output)
-}
-
-// ---------------------------------------------------------------------------
-// Response helpers
-// ---------------------------------------------------------------------------
-
-fn success_response(request: &JsonRpcRequest, result: serde_json::Value) -> JsonRpcResponse {
-    JsonRpcResponse {
-        jsonrpc: "2.0".to_string(),
-        id: request.id.clone(),
-        result: Some(result),
-        error: None,
-    }
-}
-
-fn error_response(request: &JsonRpcRequest, code: i32, message: &str) -> JsonRpcResponse {
-    JsonRpcResponse {
-        jsonrpc: "2.0".to_string(),
-        id: request.id.clone(),
-        result: None,
-        error: Some(JsonRpcError {
-            code,
-            message: message.to_string(),
-        }),
-    }
-}
-
-fn method_not_found(request: &JsonRpcRequest) -> JsonRpcResponse {
-    error_response(
-        request,
-        -32601,
-        &format!("Method not found: {}", request.method),
-    )
 }
 
 #[cfg(test)]

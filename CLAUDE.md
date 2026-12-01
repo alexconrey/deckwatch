@@ -68,6 +68,7 @@ src/                              # Rust backend (library + thin binary)
     gitops.rs                     # GitOps config CRUD (DB-backed)
     logs.rs                       # Log streaming (SSE) + bulk history
     mcp.rs                        # MCP server (JSON-RPC 2.0, 34 deckwatch tools + mcp-k8s)
+    mcp_revision.rs               # MCP protocol revisions: 2026-07-28 next to 2025-11-25
     mcp_guardrails.rs             # mcp_tuning.guardrails → mcp-k8s ActionPermissions
     monitoring.rs                 # PodMonitor CRD management
     diagnostics.rs                # AI diagnostic job creation
@@ -355,8 +356,19 @@ refuses a tag that doesn't match all of the versions.
 
 ## MCP Server
 
-Deckwatch exposes an MCP endpoint at `POST /mcp` (JSON-RPC 2.0, MCP 2025-11-25 spec).
+Deckwatch exposes an MCP endpoint at `POST /mcp` (JSON-RPC 2.0), serving MCP
+protocol revisions 2026-07-28 and 2025-11-25 side by side.
 Claude Code connects via `claude mcp add --transport http <name> <url>/mcp`.
+
+`src/handlers/mcp_revision.rs` decides per request with mcp-k8s's helpers
+(`mcp_k8s::mcp::revision`, `streamable_http`, `extension`): a request whose
+`params._meta` carries `io.modelcontextprotocol/protocolVersion` is served
+statelessly per 2026-07-28 (`server/discover`, result envelopes and caching
+hints, header checks, no sessions); `initialize` and everything else go to the
+2025-11-25 path in `handle_mcp`, which must stay as it was
+(`initialize_is_unchanged` in `mcp_revision_tests.rs` pins it). The JSON-RPC
+types are mcp-k8s's (`mcp_k8s::mcp::JsonRpcError` carries `data`). MCP
+extensions are 2026-07-28 only (`mcp_revision::extensions()`).
 
 34 deckwatch-specific tools (`deckwatch_tool_definitions()` in
 `src/handlers/mcp.rs`) plus 200+ upstream K8s tools from mcp-k8s (deployments,

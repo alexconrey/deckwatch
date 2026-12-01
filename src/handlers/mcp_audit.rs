@@ -109,7 +109,7 @@ impl CallRecord {
             argument_keys: argument_keys(tool, own.is_some(), args, summary),
             arguments: summary.arguments.clone(),
             denied_rule: None,
-            client: ctx.session.as_ref().map(|s| s.client.clone()),
+            client: ctx.client().cloned(),
             session_id: ctx.session.as_ref().map(|s| s.id.clone()),
             trace_id: ctx.trace_id.clone(),
         }
