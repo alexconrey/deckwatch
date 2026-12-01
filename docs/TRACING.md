@@ -421,7 +421,8 @@ OpenTelemetry GenAI MCP conventions (status *Development*), implemented in
 - **Metric:** `mcp.server.operation.duration`, in seconds, with the conventions' buckets and only
   `mcp.method.name`, `gen_ai.tool.name`, `gen_ai.operation.name`, `error.type`, `mcp_k8s.action` and
   `mcp_k8s.decision` as attributes. The namespace, resource, client and session are never metric
-  attributes.
+  attributes. The bundled Grafana dashboards chart it; see
+  [MCP.md](MCP.md#metrics-in-grafana).
 - mcp-k8s reports the metric as log events on the target `mcp_k8s::telemetry::metrics`. deckwatch
   keeps them out of stdout and OTLP logs; only the metrics pipeline reads them.
 

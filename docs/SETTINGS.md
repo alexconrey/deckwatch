@@ -111,6 +111,19 @@ reads them at startup, so a change applies after a restart, and an
 that omits `observability` (or `tracing`) keeps the stored value. See
 [TRACING.md](TRACING.md#10-deckwatchs-own-telemetry).
 
+### Grafana link
+
+`observability.grafana_url` (the base URL of the Grafana with deckwatch's
+dashboards, such as `https://grafana.example.com`) and
+`observability.grafana_mcp_dashboard_uid` (empty means `deckwatch-mcp`, the
+uid of the bundled MCP dashboard) give the MCP activity page its **Open in
+Grafana** link, `<grafana_url>/d/<uid>` over the page's time window. The URL is
+checked like the OTLP endpoints (`http://` or `https://`, no credentials,
+query or fragment), and the uid like Grafana checks one (up to 40 letters,
+digits, `-` and `_`). They apply as soon as they are saved, and every change
+is audit-logged. See [MCP.md](MCP.md#metrics-in-grafana) for importing the
+dashboards.
+
 ### Container registry
 
 The embedded OCI registry is controlled by the Helm chart
