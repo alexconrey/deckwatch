@@ -105,9 +105,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `http://<prometheus>:9090/api/v1/otlp/v1/metrics` and restart deckwatch.
   Then import the dashboards from `dashboards/` again. If deckwatch's job
   isn't `deckwatch` (you set `service.namespace` or another service name),
-  pick it in their new **Job (OTLP)** variable. With more than one replica,
-  give each pod its own `service.instance.id`, for example
-  `telemetry.otlp.resourceAttributes` `service.instance.id: $(POD_NAME)`. See
+  pick it in their new **Job (OTLP)** variable. See
   [docs/MCP.md](docs/MCP.md#metrics-in-grafana). (#427, #398)
 - **Compiled plugins are cached only if `DECKWATCH_CACHE_DIR` is set.**
   extism used to cache them in wasmtime's default directory under `$HOME`
@@ -295,6 +293,15 @@ Changes merged since the last release are listed under `[Unreleased]`.
   dashboard's loaded-plugins stat does the same. Active SSE connections,
   which are each replica's own, are now added up across replicas. (#427,
   #397)
+- **Each replica's OpenTelemetry export has its own `service.instance.id`.**
+  deckwatch set none, so replicas exporting metrics to the same Prometheus
+  OTLP receiver produced the same series (the receiver makes the attribute
+  the `instance` label), and overwrote each other's values. deckwatch now
+  sets it on traces, logs and metrics to the pod name (`POD_NAME`, which the
+  chart sets from the downward API), else `HOSTNAME`, else a random UUID
+  chosen at startup. A `service.instance.id` set in
+  `OTEL_RESOURCE_ATTRIBUTES` (Helm `telemetry.otlp.resourceAttributes`) still
+  wins.
 - **Plugin calls no longer stall the server, so the pod stops restarting.**
   Plugins ran on the async runtime's worker threads, and a container CPU
   limit under 2 cores leaves the runtime a single worker. While a plugin ran
