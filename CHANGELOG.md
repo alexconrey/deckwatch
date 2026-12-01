@@ -454,7 +454,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `values.yaml` comments for `database.persistence` now say that the volume
   at `/data` also holds uploaded plugins, which are lost on restart without
   it, and that with `database.urlFromSecret` the chart keeps the volume
-  unless `persistence.enabled` is `false`.
+  unless `persistence.enabled` is `false`. (#442)
 - **Saving a Deployment's pod labels and annotations, or its node affinity,
   no longer removes its container's CPU and memory requests and limits.** The
   REST update replaced the first container's resources on every call, so a
