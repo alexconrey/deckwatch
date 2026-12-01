@@ -2910,12 +2910,15 @@ async fn reconcile_pending_resources(state: &AppState) {
         }
 
         // Resources often only become available on a background poll (e.g. an
-        // RDS instance finishing creation), so plugins emit their Kubernetes
-        // objects (IRSA ServiceAccounts, bootstrap Jobs) here. Apply them the
-        // same way the provision/refresh handlers do.
-        if !result.kubernetes_resources.is_empty() {
-            let failures = crate::plugins::apply_kubernetes_resources(
-                &outcome.k8s_resources(&result.kubernetes_resources),
+        // RDS instance finishing creation), so plugins ask for their
+        // ServiceAccounts and emit their Kubernetes objects (bootstrap Jobs)
+        // here. Create and apply them the same way the provision/refresh
+        // handlers do.
+        {
+            let failures = crate::plugins::apply_provision_objects(
+                &outcome,
+                &result,
+                &ns,
                 &state.kube_client,
                 &state.plugin_telemetry,
             )

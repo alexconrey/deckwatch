@@ -101,7 +101,7 @@ extism = "1.41"
 # Types only: its dependencies are serde and serde_json, and its one
 # wasm-only item (`now()`) isn't compiled for the host. When bumping the tag,
 # src/plugins_contract_tests.rs shows what changed on the wire.
-deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.10.1" }
+deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.10.2" }
 
 [dev-dependencies]
 tempfile = "3"

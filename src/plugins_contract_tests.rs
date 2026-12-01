@@ -907,6 +907,10 @@ fn provision_results_and_service_account_requests_are_written_as_before() {
             "kind": "ServiceAccount",
             "metadata": {"name": "shop-sa", "namespace": "shop"},
         })],
+        wants_service_accounts: vec![WantsServiceAccount {
+            name: "shop-db-bootstrap".to_string(),
+            irsa_role_arn: "arn:aws:iam::123456789012:role/shop-bootstrap".to_string(),
+        }],
         errors: vec!["tag missing".to_string()],
         warnings: vec!["still creating".to_string()],
         status: ProvisioningStatus::Available,
@@ -920,6 +924,7 @@ fn provision_results_and_service_account_requests_are_written_as_before() {
             r#""sidecars":[{"name":"pgbouncer","image":"pgbouncer:1.23","env":[],"volumes":[],"volume_mounts":[],"primary_volume_mounts":[]}],"#,
             r#""init_containers":[{"name":"migrate","image":"migrate:4","env":[],"volumes":[],"volume_mounts":[],"primary_volume_mounts":[]}],"#,
             r#""kubernetes_resources":[{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"shop-sa","namespace":"shop"}}],"#,
+            r#""wants_service_accounts":[{"name":"shop-db-bootstrap","irsa_role_arn":"arn:aws:iam::123456789012:role/shop-bootstrap"}],"#,
             r#""errors":["tag missing"],"warnings":["still creating"],"status":"Available","retry_after_secs":30,"#,
             r#""events":[{"severity":"warning","code":"aws.slow","message":"still creating","retryable":false}]}"#,
         )
@@ -1013,6 +1018,13 @@ fn plugin_output_types_have_the_same_fields() {
             label: "Naming".to_string(),
             ..Default::default()
         }],
+        skills: vec![sdk::PluginSkill {
+            name: "aws-provision-s3".to_string(),
+            files: vec![sdk::SkillFile {
+                path: "SKILL.md".to_string(),
+                content: "# Provision S3".to_string(),
+            }],
+        }],
     };
     assert_eq!(
         serde_json::to_value(&metadata).unwrap(),
@@ -1030,6 +1042,8 @@ fn plugin_output_types_have_the_same_fields() {
             "min_deckwatch_version": "0.7.0",
             "mcp_tuning_fields": [{"key": "naming", "label": "Naming", "description": "",
                                    "placeholder": ""}],
+            "skills": [{"name": "aws-provision-s3",
+                        "files": [{"path": "SKILL.md", "content": "# Provision S3"}]}],
         })
     );
     assert_eq!(
