@@ -962,6 +962,12 @@ export interface ApplicationDetail {
   health: ApplicationHealth;
 }
 
+/** Response of application create. */
+export interface ApplicationCreateResponse extends ApplicationDetail {
+  /** What the plugins that ran on the starter Deployment reported. */
+  plugin_events?: PluginEventReport[];
+}
+
 export interface ApplicationListResponse {
   applications: ApplicationSummary[];
 }

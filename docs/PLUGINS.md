@@ -58,15 +58,16 @@ deckwatch settings PUT
       └─ background task: re-fetch plugins from new config
            update AppState.plugins (atomic swap via RwLock)
 
-deployment create or update (POST /api/:ns/deployments, PATCH /...)
-  └─ apply user-supplied values to Deployment object
+deployment create or update (see "Which writes run plugins" below)
+  └─ build the Deployment from the request (mcp-k8s builds it, behind its
+     guardrails, for MCP create_deployment and update_deployment)
       └─ for each loaded plugin:
            instantiate plugin (fresh WASM instance per call)
            call plugin.apply(PluginContext{namespace, name, annotations, labels})
            merge returned env_vars into primary container (skipping existing names)
            merge returned sidecars into pod spec (skipping existing container names)
            record injected names in deployment annotations
-      └─ apply merged Deployment to Kubernetes API
+      └─ write the merged Deployment to the Kubernetes API, once
 ```
 
 Every call compiles the plugin's WebAssembly before instantiating it. With
@@ -75,6 +76,65 @@ values), compiled code is cached on disk in that directory: each pod compiles
 a plugin binary once, and later calls load it from the cache. Without it,
 every call compiles. A cache directory deckwatch can't use is logged and the
 cache turned off; the cache never makes a plugin call fail.
+
+### Which writes run plugins
+
+Plugins run when deckwatch itself creates or updates a whole Deployment,
+before it is written, so their changes go out in the same write (and the same
+rollout):
+
+| Write | Web UI and REST API | MCP |
+|---|---|---|
+| Create a Deployment | `POST /api/namespaces/{ns}/deployments` | `create_deployment` |
+| Update a Deployment | `PUT /api/namespaces/{ns}/deployments/{name}` | `update_deployment` |
+| A new application's starter Deployment | `POST /api/namespaces/{ns}/applications` with `create_deployment` or `git` | `create_application` (`create_deployment` defaults to true) |
+
+Every one of them runs the same plugin step. The plugins see the
+Deployment's annotations and its pod template's labels, and their results are
+handled the same way: the same env vars, sidecars, init containers, volumes and
+ServiceAccount in the Deployment, the same annotations recording them, the same
+Kubernetes objects and ServiceAccounts applied once the Deployment is written,
+and the same plugin status, Kubernetes Events and events in the response
+(`plugin_events` from the REST API; after the result, inside the
+untrusted-content fence, over MCP).
+
+**Over MCP**, `create_deployment` and `update_deployment` are mcp-k8s's
+typed tools. mcp-k8s still builds the Deployment (for an update, its patch,
+checked with a server-side dry run) and checks it against the
+[guardrails](MCP.md#guardrails) before any plugin runs: a call they refuse
+runs no plugin. Deckwatch then runs the plugins on the result, checks what they
+added against the guardrails too, and writes once, itself. With no plugin
+loaded, the tools are mcp-k8s's, unchanged. (`create_application` is one of
+deckwatch's own tools, which the guardrails don't check.) Some details:
+
+- `create_deployment` takes the opt-in annotations (`annotations`, the
+  Deployment's, which plugins read) and labels (`labels`). `update_deployment`
+  can't change a Deployment's annotations; it runs the plugins with the ones
+  the Deployment has.
+- A Deployment created over MCP gets mcp-k8s's secure defaults before the
+  plugins run. One of them leaves out the ServiceAccount token
+  (`automountServiceAccountToken: false`) when the call names no service
+  account; when a plugin binds the pods to one, deckwatch mounts its token, as
+  the REST API does, unless the call set `automount_service_account_token`.
+- A `service_account`-only `update_deployment` is deckwatch's own patch, which
+  the guardrails don't check, with or without plugins; the plugins run on it
+  too.
+- An update the plugins take part in is retried from the start, plugins
+  included, when the Deployment changes between mcp-k8s's dry run and the write.
+
+**Still without plugins**, until deckwatch runs them from a mutating admission
+webhook (the second step of
+[#283](https://github.com/alexconrey/deckwatch/issues/283)): the YAML editor,
+kubectl, GitOps tools and deckwatch's own image updates after a build, MCP
+`apply_manifest`, cloning and promoting a Deployment, and the actions that
+change one thing (scale, restart, rollback, probes and containers in the UI or
+the REST API, and over MCP `scale_application`, `restart_application`,
+`scale_deployment`, `restart_deployment`, `rollback_deployment`,
+`update_deployment_labels`, `update_deployment_annotations` and
+`update_deployment_affinity`). A Deployment
+changed only these ways gets its plugins' changes the next time one of the
+writes above saves it. Separately, the reconcile loop applies an application's
+provisioned resources to its workloads every 10 seconds.
 
 ### Time limit
 
@@ -283,6 +343,12 @@ kubectl annotate deployment my-app \
 
 **GitOps** — commit the annotation to the deployment manifest in the GitOps repo.
 
+**MCP** — pass it in `create_deployment`'s `annotations`.
+
+Adding an annotation with the YAML editor, kubectl or GitOps doesn't run the
+plugins by itself: they run the next time deckwatch creates or updates the
+Deployment (see [Which writes run plugins](#which-writes-run-plugins)).
+
 ---
 
 ## Annotation tracking
@@ -437,12 +503,13 @@ resource id, a Kubernetes object, a `retryable` flag and a hint:
 Where they show up:
 
 - **The response of the action that ran the plugin**, warnings included even
-  when it succeeds: `plugin_events` on deployment create and update, and on
-  provision and refresh; `{message, plugin_events,
-  kubernetes_resource_deletions}` from deprovision (the `message` is what the
-  plugin says it did and didn't clean up). A
+  when it succeeds: `plugin_events` on deployment create and update,
+  application create (its starter Deployment), and provision and refresh;
+  `{message, plugin_events, kubernetes_resource_deletions}` from deprovision
+  (the `message` is what the plugin says it did and didn't clean up). A
   `provision()` that fails outright returns 502 with the events. The MCP
-  tools `provision_resource`, `refresh_resource`, `deprovision_resource`,
+  tools `create_deployment`, `update_deployment`, `create_application`,
+  `provision_resource`, `refresh_resource`, `deprovision_resource`,
   `validate_plugin` and `enable_plugin` return them too, inside a fence that
   marks them as untrusted text.
 - **Plugin status**: the current state of every call target (a provisioned
@@ -591,7 +658,8 @@ If a plugin's calls really need longer, raise `DECKWATCH_PLUGIN_CALL_TIMEOUT`.
 
 - Verify the deployment has the annotation the plugin checks for
 - Check that the annotation value matches exactly (case-sensitive, e.g. `"enabled"` not `"true"`)
-- Check the `plugin_events` in the deployment create/update response (the UI shows them after saving), or look for `plugin event:` lines in the deckwatch logs. A `plugin.trap`, `plugin.timeout` or `plugin.output_invalid` code means the plugin failed and was skipped.
+- Check the `plugin_events` in the deployment create/update response (the UI shows them after saving; MCP `create_deployment` and `update_deployment` add them to their result), or look for `plugin event:` lines in the deckwatch logs. A `plugin.trap`, `plugin.timeout` or `plugin.output_invalid` code means the plugin failed and was skipped.
+- Check how the Deployment was last changed: only [some writes](#which-writes-run-plugins) run plugins.
 
 ### Env vars not appearing after update
 
@@ -611,7 +679,8 @@ For developers working on deckwatch itself:
 - **`src/plugin_events.rs`** — turning results and failures into plugin events: normalization, secret masking, caps, the LLM fence and the log rate limit
 - **`src/handlers/settings.rs`** — `PluginConfig` and `PluginSource` types, background refresh on settings PUT
 - **`src/state.rs`** — `AppState.plugins: Arc<RwLock<Vec<LoadedPlugin>>>`
-- **`src/handlers/deployments.rs`** — `apply_plugins()` called in both `create` and `update` handlers
+- **`src/handlers/deployments.rs`** — `run_plugins()`, the plugin step of every Deployment create and update deckwatch writes (it calls `apply_plugins()`); `PluginStep::written()` handles what follows the write
+- **`src/handlers/mcp_deployments.rs`** — MCP `create_deployment` and `update_deployment` with plugins loaded: mcp-k8s's tool runs with its write held back, then `run_plugins()`, then one write
 
 Plugins are instantiated fresh per deployment operation (not pooled). This avoids thread-safety concerns with extism `Plugin` instances and keeps memory bounded since WASM binaries for a single-function plugin are typically 50–200 KB.
 

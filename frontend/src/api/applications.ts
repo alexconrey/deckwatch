@@ -1,6 +1,7 @@
 import { apiFetch } from "./client";
 import type {
   AddMemberRequest,
+  ApplicationCreateResponse,
   ApplicationDetail,
   ApplicationListResponse,
   ApplicationObservability,
@@ -18,7 +19,7 @@ export const applicationsApi = {
     apiFetch<ApplicationDetail>(`/namespaces/${ns}/applications/${name}`),
 
   create: (ns: string, body: CreateApplicationRequest) =>
-    apiFetch<ApplicationDetail>(`/namespaces/${ns}/applications`, {
+    apiFetch<ApplicationCreateResponse>(`/namespaces/${ns}/applications`, {
       method: "POST",
       body: JSON.stringify(body),
     }),

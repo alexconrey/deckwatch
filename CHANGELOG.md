@@ -19,6 +19,20 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **The MCP endpoint also speaks protocol revision 2026-07-28.** Nothing to
+  configure, and clients on 2025-11-25 (the `initialize` handshake) are served
+  exactly as before. A 2026-07-28 request carries `MCP-Protocol-Version`,
+  `Mcp-Method` and, for `tools/call` and `prompts/get`, `Mcp-Name` headers
+  that must match its body, so a proxy or ingress in front of `/mcp` must pass
+  them through (most do). See Added and
+  [docs/MCP.md](docs/MCP.md#protocol-details). (#437, #430)
+- **`/metrics` no longer shows mcp-k8s's MCP counters.** mcp-k8s v0.8.0
+  removed `mcp_k8s_tool_calls_total` and `mcp_k8s_tool_call_duration_seconds`
+  (deprecated in v0.7.0), which deckwatch's `/metrics` used to expose for the
+  tool calls mcp-k8s runs. The bundled dashboards don't read them (#427); move
+  any other queries to the OTLP histogram `mcp_server_operation_duration_seconds`,
+  which counts every call once. deckwatch's own `deckwatch_mcp_tool_calls_total`
+  and `deckwatch_mcp_requests_total` are unchanged. (#437)
 - **The MCP endpoint's Kubernetes tools now have guardrails, on by
   default.** The embedded mcp-k8s moves from v0.5.2 to v0.7.0, and deckwatch
   turns on its secure defaults, except that `apply_manifest` stays available.
@@ -170,6 +184,38 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Added
 
+- **MCP protocol revision 2026-07-28, next to 2025-11-25,** on the same
+  `POST /mcp`, decided per request with the mcp-k8s library's protocol
+  helpers. A request whose `params._meta` carries
+  `io.modelcontextprotocol/protocolVersion` is served statelessly:
+  - `server/discover` returns the supported versions (`2026-07-28`,
+    `2025-11-25`), deckwatch's capabilities (with an `extensions` object, empty
+    for now), the same instructions as `initialize`, and deckwatch's name and
+    version.
+  - Every result has `resultType: "complete"` and deckwatch's identity under
+    `_meta`. `server/discover` and `tools/list` carry `ttlMs: 60000` and
+    `cacheScope: "private"`, since they follow the settings; `prompts/list`
+    carries `ttlMs: 300000` and `"public"`.
+  - A tool that runs and fails, or that a guardrail refuses, is a result with
+    `isError: true`, so the agent sees why; an unknown tool or prompt is
+    `-32602`.
+  - The `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers must
+    match the body: otherwise `400` with `HeaderMismatch` (`-32020`). An
+    unsupported version is `400` with `UnsupportedProtocolVersion`
+    (`-32022`, listing the supported versions), malformed `_meta` is `400`
+    with `-32602`, and an unknown method is `404` with `-32601`.
+  - No sessions: no `Mcp-Session-Id` is issued, and one sent is ignored;
+    telemetry and audit rows name the client from the request's `_meta`.
+    Notifications get `202 Accepted` and are dropped. `initialize`, `ping`,
+    `logging/setLevel`, `resources/subscribe` and `subscriptions/listen`
+    don't exist in this revision.
+
+  2025-11-25 is unchanged: the same `initialize` result and session, tool
+  errors as JSON-RPC errors (`-32000`), and HTTP `200` for every response. See
+  [docs/MCP.md](docs/MCP.md#protocol-details). (#437, #430)
+- `get_pod_logs` takes `previous: true` to read the logs of a container's
+  previous, terminated instance, for example in `CrashLoopBackOff` (mcp-k8s
+  v0.8.0). (#437)
 - **Plugins can ask deckwatch for ServiceAccounts from `provision()`.** A
   plugin's provision result can list `wants_service_accounts` (plugin SDK
   0.10.2), and deckwatch creates each one, or sets the IRSA annotation on an
@@ -315,6 +361,28 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **MCP `create_deployment`, `update_deployment` and `create_application`
+  now run plugins, as the web UI and REST API do.** No MCP write ran them, so
+  a Deployment an agent created or updated got no plugin env vars, sidecars,
+  init containers, ServiceAccount or Kubernetes objects until it was next
+  saved in the UI. Now the plugins run on the Deployment before it is written,
+  and their changes go out in the same write, so it rolls out once. mcp-k8s
+  still builds the Deployment (for an update, its patch) and checks it
+  against the guardrails first: a call they refuse runs no plugin, and what
+  the plugins add is checked too. The tools' results end with the plugin
+  events, inside the untrusted-content fence, and plugin status, Kubernetes
+  Events, objects and ServiceAccounts are handled as for the REST API. When a
+  plugin binds the pods of a Deployment created over MCP to a ServiceAccount,
+  its token is mounted, as through the REST API, unless the call set
+  `automount_service_account_token`. With no plugin loaded, the tools behave
+  as before. An application's starter Deployment, from the UI as well as over
+  MCP, now runs plugins too, and `POST /api/namespaces/{ns}/applications`
+  returns their `plugin_events`.
+  The YAML editor, kubectl, GitOps, `apply_manifest` and the actions that
+  change one thing (scale, restart, rollback, labels, ...) still don't run
+  plugins. See
+  [docs/PLUGINS.md](docs/PLUGINS.md#which-writes-run-plugins). (Part of
+  #283, #436)
 - **Builds no longer fail now and then with `NAME_UNKNOWN: unknown route`
   when the registry is behind an ingress with TLS.** deckwatch passed Kaniko
   `--insecure-registry`, and crane `--insecure`, for the public registry URL
@@ -389,6 +457,10 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Dependencies
 
+- mcp-k8s v0.7.0 → v0.8.0: protocol revision 2026-07-28 and its helpers, and
+  `get_pod_logs` `previous` (see Added); its Prometheus metrics are gone (see
+  Upgrade notes). deckwatch now uses the library's JSON-RPC types, whose
+  errors carry `data`. kube and k8s-openapi are unchanged. (#437)
 - mcp-k8s v0.5.2 → v0.7.0, and kube 5.1.0 → 5.2.0. mcp-k8s 0.7 deprecates
   the Prometheus metrics `mcp_k8s_tool_calls_total` and
   `mcp_k8s_tool_call_duration_seconds`, which deckwatch's `/metrics` still

@@ -566,6 +566,11 @@ paths:
     post:
       tags: [Applications]
       summary: Create an application (grouping of deployments)
+      description: |
+        With `create_deployment` or `git`, a starter Deployment is created,
+        and plugins run on it before it is, as on a deployment create. Their
+        events (warnings included, even on success) are returned in
+        `plugin_events`, omitted when no plugin reported anything.
       responses: { "201": { description: Created } }
   /api/namespaces/{ns}/applications/{name}:
     parameters:
@@ -1623,8 +1628,9 @@ components:
       type: object
       description: |
         MCP settings: guidance appended to tool descriptions (one string per
-        resource group, `global` in the `initialize` instructions), and the
-        guardrails of the Kubernetes tools.
+        resource group, `global` in the server instructions, which travel in
+        `initialize` and `server/discover`), and the guardrails of the
+        Kubernetes tools.
       properties:
         global: { type: string }
         namespaces: { type: string }

@@ -536,6 +536,80 @@ async fn a_failed_initialize_starts_no_session() {
     assert!(headers.get(SESSION_HEADER).is_none());
 }
 
+/// A 2026-07-28 `tools/call`, with its standard headers and any `extra`
+/// ones.
+fn modern_call(tool: &str, extra: &[(&'static str, &str)]) -> (HeaderMap, Value) {
+    let mut msg = call(tool, json!({}));
+    msg["params"]["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "modern-client", "version": "9.1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+    headers.insert("mcp-method", "tools/call".parse().unwrap());
+    headers.insert("mcp-name", tool.parse().unwrap());
+    for (name, value) in extra {
+        headers.insert(*name, value.parse().unwrap());
+    }
+    (headers, msg)
+}
+
+/// A 2026-07-28 request describes its client and version in its own
+/// `_meta`: the span says so, with no session, even when the client sends a
+/// session id deckwatch issued.
+#[tokio::test]
+async fn a_2026_07_28_request_labels_itself_from_its_meta() {
+    let state = echo_state().await;
+    let init = message(
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": "old-client", "version": "1"}}),
+    );
+    let (headers, _) = post(&state, HeaderMap::new(), init).await;
+    let session = headers[SESSION_HEADER].to_str().unwrap().to_string();
+
+    let (headers, msg) = modern_call("list_templates", &[(SESSION_HEADER, &session)]);
+    let ((headers, body), captured) = capture(post(&state, headers, msg)).await;
+    assert_eq!(body["result"]["resultType"], "complete", "{body}");
+    assert!(headers.get(SESSION_HEADER).is_none());
+    let r = one_request(&captured, "list_templates");
+    assert_eq!(
+        r.span_field(semconv::MCP_K8S_CLIENT_NAME),
+        Some("modern-client")
+    );
+    assert_eq!(r.span_field(semconv::MCP_K8S_CLIENT_VERSION), Some("9.1"));
+    assert_eq!(
+        r.span_field(semconv::MCP_PROTOCOL_VERSION),
+        Some("2026-07-28")
+    );
+    assert!(r.span_field(semconv::MCP_SESSION_ID).is_none());
+    assert!(!captured.haystack().contains("old-client"));
+}
+
+/// Requests refused before dispatch, and dropped notifications, are still
+/// one span, one metric event and one log line each, with the refusal's
+/// code as the error type.
+#[tokio::test]
+async fn refused_and_dropped_2026_07_28_messages_are_one_request_each() {
+    let state = echo_state().await;
+    // A tools/call whose Mcp-Name disagrees with its body never runs a tool.
+    let (headers, msg) = modern_call("list_templates", &[("mcp-name", "list_plugins")]);
+    let ((_, body), captured) = capture(post(&state, headers, msg)).await;
+    assert_eq!(body["error"]["code"], -32020, "{body}");
+    let r = one_request(&captured, "tools/call list_templates");
+    assert_eq!(r.metric_field(semconv::ERROR_TYPE), Some("-32020"));
+
+    let notification = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+    "params": {"requestId": 7, "_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }}});
+    let ((_, body), captured) = capture(post(&state, HeaderMap::new(), notification)).await;
+    assert_eq!(body, Value::Null);
+    let r = one_request(&captured, "notifications/cancelled");
+    assert_eq!(r.metric_field(semconv::ERROR_TYPE), None);
+}
+
 // ---------------------------------------------------------------------------
 // Prometheus counters
 // ---------------------------------------------------------------------------
@@ -571,10 +645,9 @@ fn counter(exposition: &str, series: &str) -> Option<u64> {
 
 /// `deckwatch_mcp_tool_calls_total` counts the tool calls deckwatch serves
 /// itself, never the ones mcp-k8s runs, including those a deckwatch tool
-/// hands on: mcp-k8s counts those in its own Prometheus metrics, which
-/// deckwatch doesn't read. (The OpenTelemetry duration metric counts every
-/// call once, whoever serves it; see
-/// `the_duration_metric_names_every_tool_call_and_its_outcome`.)
+/// hands on. mcp-k8s 0.8 no longer counts those in Prometheus metrics of its
+/// own: the OpenTelemetry duration metric counts every call once, whoever
+/// serves it (see `the_duration_metric_names_every_tool_call_and_its_outcome`).
 #[test]
 fn deckwatch_counts_only_the_tool_calls_it_serves() {
     let text = prometheus_after(vec![
@@ -615,6 +688,11 @@ fn deckwatch_counts_only_the_tool_calls_it_serves() {
             "{tool} counted by deckwatch:\n{text}"
         );
     }
+    // mcp-k8s 0.8 records nothing through the `metrics` facade.
+    assert!(
+        !text.lines().any(|line| line.starts_with("mcp_")),
+        "mcp-k8s series in /metrics:\n{text}"
+    );
 }
 
 #[test]
