@@ -537,6 +537,53 @@ async fn create_deployment_runs_the_plugins_as_rest_create_does() {
     assert_eq!(status_rows(&mcp_state).await, rest_rows);
 }
 
+/// A 2026-07-28 `tools/call` of `create_deployment` goes through the same
+/// dispatch: the plugin's changes are in the one create, and its warning is
+/// in an ordinary result (not `isError`), exactly as on 2025-11-25.
+#[tokio::test]
+async fn a_2026_07_28_create_deployment_runs_the_plugins_too() {
+    let cluster = Cluster::default();
+    let kube = cluster.kube();
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path(), vec![vault()], Some(kube.client())).await;
+    crate::plugin_status::spawn_worker(&state);
+    let mut headers = HeaderMap::new();
+    headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+    headers.insert("mcp-method", "tools/call".parse().unwrap());
+    headers.insert("mcp-name", "create_deployment".parse().unwrap());
+    let request: JsonRpcRequest = serde_json::from_value(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "create_deployment",
+            "arguments": create_args(),
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    }))
+    .unwrap();
+    let response = handle_mcp(State(state.clone()), headers, Json(request))
+        .await
+        .into_response();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let result = &body["result"];
+    assert_eq!(result["resultType"], "complete", "{body}");
+    assert!(result.get("isError").is_none(), "{body}");
+    let (summary, events) = split(result["content"][0]["text"].as_str().unwrap());
+    assert_eq!(summary["name"], "web");
+    assert_warning_fenced(&events);
+
+    assert_eq!(sent(&kube, "POST", DEPLOYMENTS, false).len(), 1);
+    assert_eq!(plugin_effects(&cluster.stored()), expected_effects());
+}
+
 #[tokio::test]
 async fn update_deployment_runs_the_plugins_as_rest_update_does() {
     // REST.

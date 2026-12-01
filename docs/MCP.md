@@ -313,10 +313,11 @@ checks don't cover; see below.)
 
 ### When a call is refused
 
-The call returns an error (JSON-RPC code `-32000`, as for every tool error;
-mcp-k8s 0.7 returns MCP `isError` results instead, which deckwatch doesn't
-yet) that names the rule. mcp-k8s names its own server's flag and setting;
-deckwatch adds the setting to change on deckwatch:
+The call fails with a message that names the rule: on protocol revision
+2025-11-25, a JSON-RPC error (code `-32000`, as for every tool error); on
+2026-07-28, a result with `isError: true` (see
+[Protocol Details](#protocol-details)). mcp-k8s names its own server's flag
+and setting; deckwatch adds the setting to change on deckwatch:
 
 ```
 rejected by the mcp-k8s workload policy (1 violation):
@@ -325,9 +326,10 @@ These guardrails apply to every typed tool and the custom resource tools. Don't 
 On deckwatch, an admin sets these guardrails in Settings → MCP Tuning → Kubernetes tool guardrails (mcp_tuning.guardrails), not with the mcp-k8s server flags above: allow_load_balancer is an exception to add (mcp_tuning.guardrails.exceptions).
 ```
 
-The `initialize` instructions tell agents to report a refusal to the user
-rather than work around it, and to use `apply_manifest` only when the user
-asks for a raw manifest to be applied.
+The server instructions (in the `initialize` and `server/discover` results)
+tell agents to report a refusal to the user rather than work around it, and
+to use `apply_manifest` only when the user asks for a raw manifest to be
+applied.
 
 ### What the guardrails don't cover
 
