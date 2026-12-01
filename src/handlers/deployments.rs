@@ -414,76 +414,20 @@ pub async fn create(
         ..Default::default()
     };
 
-    // Apply plugins: inject env vars and sidecars before the kube API call;
-    // collect kubernetes_resources and wanted service accounts to apply after
-    // the deployment is committed.
-    let application = application_of(deployment.metadata.labels.as_ref());
-    let plugin_report: crate::plugins::PluginApplyReport = {
-        // A snapshot, so the plugin list isn't locked while the plugins run.
-        let plugins = state.plugins.read().await.clone();
-        if !plugins.is_empty() {
-            let call = crate::plugins::PluginCall::new(
-                &state.plugin_telemetry,
-                crate::plugins::Trigger::DeploymentCreate,
-            )
-            .namespace(&ns)
-            .application(&application)
-            .deployment(&req.name);
-            let ctx = crate::plugins::PluginContext {
-                namespace: ns.clone(),
-                deployment_name: req.name.clone(),
-                annotations: deployment
-                    .metadata
-                    .annotations
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect(),
-                labels: deployment
-                    .spec
-                    .as_ref()
-                    .and_then(|s| s.template.metadata.as_ref())
-                    .and_then(|m| m.labels.as_ref())
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect(),
-                plugin_outputs: Default::default(),
-                provisioned_resources: Default::default(),
-                trace_context: None,
-            };
-            let dep_annotations = deployment
-                .metadata
-                .annotations
-                .get_or_insert_with(BTreeMap::new);
-            match deployment
-                .spec
-                .as_mut()
-                .and_then(|spec| spec.template.spec.as_mut())
-            {
-                Some(pod_spec) => {
-                    crate::plugins::apply_plugins(&plugins, &ctx, pod_spec, dep_annotations, &call)
-                        .await
-                }
-                None => Default::default(),
-            }
-        } else {
-            Default::default()
-        }
-    };
-    let plugin_events = plugin_report.reports();
+    let plugins = run_plugins(
+        &state,
+        &ns,
+        &mut deployment,
+        crate::plugins::Trigger::DeploymentCreate,
+    )
+    .await;
+    let plugin_events = plugins.events();
 
     let t = K8sTimer::new("deployments", "create");
     let created = api.create(&PostParams::default(), &deployment).await;
     t.finish(created.is_ok());
     let created = created?;
-    report_apply_status(&state, &ns, &application, &created, &plugin_report);
-
-    // Apply plugin-declared kubernetes resources (CRDs, ExternalSecrets, etc.)
-    // and wanted service accounts after the deployment is committed.
-    // Best-effort: failures are logged and reported as plugin events, but do
-    // not roll back the deployment.
-    spawn_plugin_followups(&state, &ns, &application, plugin_report);
+    plugins.written(&state, &ns, &created);
     let detail = deployment_detail(&created);
 
     if let Err(e) = audit::log_action(
@@ -556,23 +500,27 @@ fn spawn_plugin_followups(
     let ns = ns.to_string();
     let application_id = (!application.is_empty()).then(|| format!("{ns}/{application}"));
     tokio::spawn(async move {
-        let failures = crate::plugins::apply_kubernetes_resources(
-            &report.kubernetes_resources,
+        // ServiceAccounts first: the objects may run as one.
+        let mut failures = crate::plugins::apply_plugin_service_accounts(
+            &report.wanted_service_accounts,
+            &ns,
             &kube_client,
             &telemetry,
         )
         .await;
+        failures.extend(
+            crate::plugins::apply_kubernetes_resources(
+                &report.kubernetes_resources,
+                &kube_client,
+                &telemetry,
+            )
+            .await,
+        );
         if let Some(application_id) = application_id {
             for update in crate::plugin_status::failures_by_plugin(&application_id, failures) {
                 telemetry.report(update);
             }
         }
-        crate::plugins::apply_wanted_service_accounts(
-            &report.wanted_service_accounts,
-            &ns,
-            &kube_client,
-        )
-        .await;
     });
 }
 
@@ -701,68 +649,21 @@ pub async fn update(
         }
     }
 
-    // Apply plugins after user edits; collect kubernetes_resources and
-    // wanted service accounts to apply after the deployment replace is committed.
-    let application = application_of(dep.metadata.labels.as_ref());
-    let plugin_report: crate::plugins::PluginApplyReport = {
-        // A snapshot, so the plugin list isn't locked while the plugins run.
-        let plugins = state.plugins.read().await.clone();
-        if !plugins.is_empty() {
-            let call = crate::plugins::PluginCall::new(
-                &state.plugin_telemetry,
-                crate::plugins::Trigger::DeploymentUpdate,
-            )
-            .namespace(&ns)
-            .application(&application)
-            .deployment(&name);
-            let ctx = crate::plugins::PluginContext {
-                namespace: ns.clone(),
-                deployment_name: name.clone(),
-                annotations: dep
-                    .metadata
-                    .annotations
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect(),
-                labels: dep
-                    .spec
-                    .as_ref()
-                    .and_then(|s| s.template.metadata.as_ref())
-                    .and_then(|m| m.labels.as_ref())
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect(),
-                plugin_outputs: Default::default(),
-                provisioned_resources: Default::default(),
-                trace_context: None,
-            };
-            let dep_annotations = dep.metadata.annotations.get_or_insert_with(BTreeMap::new);
-            match dep
-                .spec
-                .as_mut()
-                .and_then(|spec| spec.template.spec.as_mut())
-            {
-                Some(pod_spec) => {
-                    crate::plugins::apply_plugins(&plugins, &ctx, pod_spec, dep_annotations, &call)
-                        .await
-                }
-                None => Default::default(),
-            }
-        } else {
-            Default::default()
-        }
-    };
-    let plugin_events = plugin_report.reports();
+    // Plugins run after the user's edits.
+    let plugins = run_plugins(
+        &state,
+        &ns,
+        &mut dep,
+        crate::plugins::Trigger::DeploymentUpdate,
+    )
+    .await;
+    let plugin_events = plugins.events();
 
     let t = K8sTimer::new("deployments", "replace");
     let updated = api.replace(&name, &PostParams::default(), &dep).await;
     t.finish(updated.is_ok());
     let updated = updated?;
-    report_apply_status(&state, &ns, &application, &updated, &plugin_report);
-
-    spawn_plugin_followups(&state, &ns, &application, plugin_report);
+    plugins.written(&state, &ns, &updated);
 
     let detail = deployment_detail(&updated);
     let pods = list_pods_for_deployment(&state, &ns, &updated).await?;
@@ -790,6 +691,133 @@ pub async fn update(
         },
         plugin_events,
     }))
+}
+
+/// What the plugin step did to a Deployment that is about to be written:
+/// [`run_plugins`]'s result. Hand it the written Deployment with
+/// [`PluginStep::written`].
+#[must_use = "call written() once the Deployment is written"]
+pub(crate) struct PluginStep {
+    /// The Deployment's application (`deckwatch.io/application`), or "".
+    application: String,
+    report: crate::plugins::PluginApplyReport,
+}
+
+impl PluginStep {
+    /// Every plugin's events, for the response.
+    pub(crate) fn events(&self) -> Vec<crate::plugin_events::PluginEventReport> {
+        self.report.reports()
+    }
+
+    /// The Deployment was written: record each plugin's `apply()` outcome as
+    /// its status for the application, and apply the Kubernetes objects and
+    /// ServiceAccounts the plugins asked for, in the background. Failures
+    /// there are logged and reported as plugin events; they never undo the
+    /// write.
+    pub(crate) fn written(self, state: &AppState, ns: &str, deployment: &Deployment) {
+        report_apply_status(state, ns, &self.application, deployment, &self.report);
+        spawn_plugin_followups(state, ns, &self.application, self.report);
+    }
+}
+
+/// The plugin step of every Deployment create and update deckwatch writes
+/// itself: the REST create and update, MCP `create_deployment` and
+/// `update_deployment`, and the starter Deployment of a new application.
+/// Every loaded plugin's `apply()` runs on `deployment` before it is written,
+/// and what the plugins return goes into it: env vars and volume mounts on
+/// the first container, sidecars, init containers, volumes, the
+/// ServiceAccount, and the annotations recording them. The plugins see the
+/// Deployment's annotations and its pod template's labels.
+///
+/// Lists and maps the step creates but leaves empty are removed again, so a
+/// Deployment no plugin changed is written exactly as it was built.
+pub(crate) async fn run_plugins(
+    state: &AppState,
+    ns: &str,
+    deployment: &mut Deployment,
+    trigger: crate::plugins::Trigger,
+) -> PluginStep {
+    let application = application_of(deployment.metadata.labels.as_ref());
+    // A snapshot, so the plugin list isn't locked while the plugins run.
+    let plugins = state.plugins.read().await.clone();
+    if plugins.is_empty() {
+        return PluginStep {
+            application,
+            report: Default::default(),
+        };
+    }
+    let name = deployment.metadata.name.clone().unwrap_or_default();
+    let call = crate::plugins::PluginCall::new(&state.plugin_telemetry, trigger)
+        .namespace(ns)
+        .application(&application)
+        .deployment(&name);
+    let ctx = crate::plugins::PluginContext {
+        namespace: ns.to_string(),
+        deployment_name: name.clone(),
+        annotations: deployment
+            .metadata
+            .annotations
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        labels: deployment
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.metadata.as_ref())
+            .and_then(|m| m.labels.as_ref())
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        plugin_outputs: Default::default(),
+        provisioned_resources: Default::default(),
+        trace_context: None,
+    };
+    let had_annotations = deployment.metadata.annotations.is_some();
+    let dep_annotations = deployment
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new);
+    let report = match deployment
+        .spec
+        .as_mut()
+        .and_then(|spec| spec.template.spec.as_mut())
+    {
+        Some(pod_spec) => {
+            let (had_volumes, had_init_containers) = (
+                pod_spec.volumes.is_some(),
+                pod_spec.init_containers.is_some(),
+            );
+            let report =
+                crate::plugins::apply_plugins(&plugins, &ctx, pod_spec, dep_annotations, &call)
+                    .await;
+            drop_if_added_empty(&mut pod_spec.volumes, had_volumes);
+            drop_if_added_empty(&mut pod_spec.init_containers, had_init_containers);
+            report
+        }
+        None => Default::default(),
+    };
+    if !had_annotations
+        && deployment
+            .metadata
+            .annotations
+            .as_ref()
+            .is_some_and(BTreeMap::is_empty)
+    {
+        deployment.metadata.annotations = None;
+    }
+    PluginStep {
+        application,
+        report,
+    }
+}
+
+/// Unset `field` again if it was unset before and is still empty.
+fn drop_if_added_empty<T>(field: &mut Option<Vec<T>>, was_set: bool) {
+    if !was_set && field.as_ref().is_some_and(Vec::is_empty) {
+        *field = None;
+    }
 }
 
 pub async fn delete(

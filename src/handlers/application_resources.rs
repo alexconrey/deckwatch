@@ -226,25 +226,25 @@ pub async fn provision(
         });
     };
 
-    let kubernetes_resources = outcome.k8s_resources(&result.kubernetes_resources);
     let state_map = result.state.clone();
     let deployment_annotations = result.deployment_annotations.clone();
     let sidecars: Vec<SidecarSpec> = result.sidecars.clone();
 
-    // Apply any Kubernetes resources emitted by the plugin.
+    // Create the ServiceAccounts the plugin asked for, then apply its
+    // Kubernetes objects.
     let mut status = outcome.status_update(status_key);
-    if !kubernetes_resources.is_empty() {
-        let failures = crate::plugins::apply_kubernetes_resources(
-            &kubernetes_resources,
-            &state.kube_client,
-            &state.plugin_telemetry,
-        )
-        .await;
-        if !failures.is_empty() {
-            status.health = Health::Failing;
-        }
-        status.events.extend(failures);
+    let failures = crate::plugins::apply_provision_objects(
+        &outcome,
+        &result,
+        &ns,
+        &state.kube_client,
+        &state.plugin_telemetry,
+    )
+    .await;
+    if !failures.is_empty() {
+        status.health = Health::Failing;
     }
+    status.events.extend(failures);
     let plugin_events = status.events.clone();
     state.plugin_telemetry.report(status);
 
@@ -338,24 +338,23 @@ pub async fn refresh(
         });
     };
 
-    let kubernetes_resources = outcome.k8s_resources(&result.kubernetes_resources);
     let state_map = result.state.clone();
     let deployment_annotations = result.deployment_annotations.clone();
     let sidecars: Vec<SidecarSpec> = result.sidecars.clone();
 
     let mut status = outcome.status_update(status_key);
-    if !kubernetes_resources.is_empty() {
-        let failures = crate::plugins::apply_kubernetes_resources(
-            &kubernetes_resources,
-            &state.kube_client,
-            &state.plugin_telemetry,
-        )
-        .await;
-        if !failures.is_empty() {
-            status.health = Health::Failing;
-        }
-        status.events.extend(failures);
+    let failures = crate::plugins::apply_provision_objects(
+        &outcome,
+        &result,
+        &ns,
+        &state.kube_client,
+        &state.plugin_telemetry,
+    )
+    .await;
+    if !failures.is_empty() {
+        status.health = Health::Failing;
     }
+    status.events.extend(failures);
     let plugin_events = status.events.clone();
     state.plugin_telemetry.report(status);
 

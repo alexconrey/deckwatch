@@ -442,8 +442,8 @@ pub fn record_build_duration(namespace: &str, deployment: &str, status: &str, du
 
 /// Record an MCP tool call deckwatch served itself (e.g. `create_application`,
 /// `exec_pod`). Calls mcp-k8s runs, including the intercepted tools deckwatch
-/// hands on (`create_deployment`), are counted by the library in its own
-/// Prometheus metrics (deprecated since mcp-k8s 0.7). The OpenTelemetry
+/// hands on (`create_deployment`), aren't counted here; the library's own
+/// Prometheus metrics for them are gone since mcp-k8s 0.8. The OpenTelemetry
 /// histogram `mcp.server.operation.duration` counts every call once, whoever
 /// serves it; the bundled Grafana dashboards read that.
 pub fn record_mcp_tool_call(tool: &str, status: &str, duration_s: f64) {

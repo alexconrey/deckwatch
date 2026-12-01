@@ -68,6 +68,9 @@ src/                              # Rust backend (library + thin binary)
     gitops.rs                     # GitOps config CRUD (DB-backed)
     logs.rs                       # Log streaming (SSE) + bulk history
     mcp.rs                        # MCP server (JSON-RPC 2.0, 34 deckwatch tools + mcp-k8s)
+    mcp_revision.rs               # MCP protocol revisions: 2026-07-28 next to 2025-11-25
+    mcp_deployments.rs            # MCP create/update_deployment with the plugin step
+    mcp_skills.rs                 # Agent Skills over MCP (built-in + plugin), instruction text
     mcp_guardrails.rs             # mcp_tuning.guardrails → mcp-k8s ActionPermissions
     monitoring.rs                 # PodMonitor CRD management
     diagnostics.rs                # AI diagnostic job creation
@@ -114,6 +117,8 @@ dashboards/                       # Grafana dashboards, imported by hand (not in
                                   #   mcp_server_operation_duration_seconds, filtered by a
                                   #   job variable; tests/dashboard_validation.rs and
                                   #   tests/deprecated_mcp_metrics.rs guard them
+skills/                           # deckwatch's built-in Agent Skills (one dir each, SKILL.md),
+                                  #   embedded at build time by src/handlers/mcp_skills.rs
 docs/                             # Published documentation (mdBook)
   ARCHITECTURE.md                 # System architecture
   MCP.md                          # MCP integration guide
@@ -355,8 +360,19 @@ refuses a tag that doesn't match all of the versions.
 
 ## MCP Server
 
-Deckwatch exposes an MCP endpoint at `POST /mcp` (JSON-RPC 2.0, MCP 2025-11-25 spec).
+Deckwatch exposes an MCP endpoint at `POST /mcp` (JSON-RPC 2.0), serving MCP
+protocol revisions 2026-07-28 and 2025-11-25 side by side.
 Claude Code connects via `claude mcp add --transport http <name> <url>/mcp`.
+
+`src/handlers/mcp_revision.rs` decides per request with mcp-k8s's helpers
+(`mcp_k8s::mcp::revision`, `streamable_http`, `extension`): a request whose
+`params._meta` carries `io.modelcontextprotocol/protocolVersion` is served
+statelessly per 2026-07-28 (`server/discover`, result envelopes and caching
+hints, header checks, no sessions); `initialize` and everything else go to the
+2025-11-25 path in `handle_mcp`, which must stay as it was
+(`initialize_is_unchanged` in `mcp_revision_tests.rs` pins it). The JSON-RPC
+types are mcp-k8s's (`mcp_k8s::mcp::JsonRpcError` carries `data`). MCP
+extensions are 2026-07-28 only (`mcp_revision::extensions()`).
 
 34 deckwatch-specific tools (`deckwatch_tool_definitions()` in
 `src/handlers/mcp.rs`) plus 200+ upstream K8s tools from mcp-k8s (deployments,
@@ -376,9 +392,31 @@ pods, services, ingresses, secrets, configmaps, RBAC, CRDs, etc.):
   `deprovision_resource`, `refresh_resource`
 
 `submit_agent_feedback` is listed only when agent feedback is enabled in
-settings. Deckwatch also replaces the upstream `update_deployment`,
-`apply_manifest` and `exec_pod` with its own implementations. Every call,
-deckwatch's or mcp-k8s's, is audit-logged at the MCP choke point.
+settings. Deckwatch also serves four mcp-k8s tools itself:
+
+- `create_deployment` and `update_deployment` run mcp-k8s's own tool. With any
+  plugin loaded, that tool's write is held back and deckwatch writes once with
+  the plugins' changes (`src/handlers/mcp_deployments.rs`).
+  `update_deployment` also takes `service_account`.
+- `apply_manifest` and `exec_pod` are deckwatch's own implementations.
+
+Every call, deckwatch's or mcp-k8s's, is audit-logged at the MCP choke point.
+
+**Skills** come from the MCP Skills extension (protocol 2026-07-28 only;
+`src/handlers/mcp_skills.rs`).
+
+- **What's served:** mcp-k8s's bundled `safe-rollout`; deckwatch's own skills
+  from the top-level `skills/` directory, embedded with `include_str!` in
+  `OWN_SKILLS` (a test fails if a file there isn't embedded); and the skills of
+  loaded plugins.
+- **Checks:** the built-in skills are linted against every tool `tools/list`
+  can show. Plugin skills must be named `<plugin>-...`, can't take a built-in
+  name, and go away when the plugin is disabled. At most 100 are served.
+- **Instructions:** they open with `RULES`, `SKILL_POINTERS` and
+  `KUBERNETES_TOOLS` from `mcp_skills.rs`, before the operator's guidance,
+  because clients keep only the first 2,048 characters. Tests pin the order
+  and the length. Tool descriptions for common tasks point at their skill
+  (`TOOL_HINTS`).
 
 The mcp-k8s permissions (workload policy, `apply_manifest`, Secret values,
 privileged CSRs, secure defaults) come from the `mcp_tuning.guardrails`
@@ -402,22 +440,59 @@ plugins.
   limited to each plugin's `allowed_hosts`. Every call has a time limit,
   `DECKWATCH_PLUGIN_CALL_TIMEOUT` (60 s by default, 1 to 3600); extism stops a
   call that runs past it, and the call fails with `plugin.timeout`.
-- **Per deployment:** every loaded plugin's `apply()` runs when a deployment is
-  created or updated through the REST API (`POST`/`PUT` handlers in
-  `src/handlers/deployments.rs`; MCP `create_deployment` does not run them).
-  Each plugin decides whether to act, usually based on deployment annotations
-  that it defines.
+- **Per deployment:** every loaded plugin's `apply()` runs when a Deployment is
+  written through any of these:
+  - the REST API (`POST`/`PUT` in `src/handlers/deployments.rs`);
+  - MCP `create_deployment` or `update_deployment`;
+  - an application's starter Deployment (`create_application`, REST and MCP).
+
+  All of them go through `deployments::run_plugins()`, so the Deployment is
+  written once, with the plugins' changes. These writes skip plugins until
+  #283's mutating admission webhook:
+  - the YAML editor, kubectl and GitOps, and image updates after a build;
+  - MCP `apply_manifest`;
+  - clone and promote;
+  - single-field actions: scale, restart, rollback, probes, containers, and
+    MCP `update_deployment_labels`/`_annotations`/`_affinity`.
+
+  "Which writes run plugins" in `docs/PLUGINS.md` keeps that list. Each plugin
+  decides whether to act, usually from annotations it defines on the
+  Deployment itself (`metadata.annotations`, not the pod template's).
 - **Per application:** plugins that declare resources are provisioned from the
   application's Infrastructure tab or with MCP `provision_resource`.
   `reconcile_application_plugins()` in `src/watcher.rs` then server-side-applies
   their env vars and sidecars to every Deployment and CronJob labelled
   `deckwatch.io/application=<app>`, every 10 s. Associations (`associate_plugin`,
   Plugins tab) are stored, but neither path reads them.
-- Plugin output can include Kubernetes objects of any kind. Deckwatch
-  server-side-applies them with its own credentials.
+- **Kubernetes objects.** Plugin output can include objects of any kind.
+  Deckwatch server-side-applies them with its own credentials. There is no
+  policy gate yet (#308); the one refusal is a `default` ServiceAccount, in any
+  namespace.
+- **ServiceAccounts.** A plugin can ask for them: `wants_service_account` from
+  `apply()`, or `wants_service_accounts` from `provision()`.
+  - Deckwatch creates them in the application's namespace, before the objects
+    (`apply_plugin_service_accounts` in `src/plugins.rs`).
+  - It refuses the namespace's `default` here too: every pod that names no
+    ServiceAccount runs as it.
+- **Skills:** a plugin's `metadata()` can carry Agent Skills (SDK 0.10.2
+  `skills`, built with `include_skill!`). `check_plugin_skills` in
+  `src/handlers/mcp_skills.rs` vets them when the plugin loads, and each
+  refusal is a plugin event. They're served over MCP while the plugin is
+  enabled (see "Skills" under MCP Server).
+- **Wire types** (`PluginContext`, `PluginResult`, `PluginMetadata`, the
+  provision and deprovision requests and results, `PluginEvent`,
+  `SidecarSpec`, ...) are deckwatch-plugin-sdk's, a git dependency pinned by
+  tag in `Cargo.toml`. `src/plugins.rs` re-exports them, so code names them
+  `crate::plugins::*`; don't copy or redefine them there. Host-only types
+  (`LoadedPlugin`, `ValidationResult`, `CallOutcome`, ...) stay in deckwatch.
+  `src/plugins_contract_tests.rs` pins the wire format: when bumping the tag,
+  keep it passing and add new fields to its samples. The SDK's enums are
+  `#[non_exhaustive]`, so a `match` on one needs a `_` arm.
 
 Key files: `src/plugins.rs` (fetch, execute, merge), `src/handlers/plugins.rs`
-(`/api/plugins`), `src/handlers/applications.rs` (associations),
+(`/api/plugins`), `src/handlers/deployments.rs` (`run_plugins`, the plugin step
+of Deployment writes), `src/handlers/mcp_deployments.rs` (MCP Deployment
+writes), `src/handlers/applications.rs` (associations),
 `src/handlers/application_resources.rs` (provisioning), `src/watcher.rs`
 (reconciler), `PluginConfig` in `src/handlers/settings.rs`. Guide:
 `docs/PLUGINS.md`.

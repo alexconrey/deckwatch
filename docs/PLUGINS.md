@@ -34,10 +34,12 @@ Deckwatch supports external plugins — compiled WASM binaries hosted in Git rep
 | Kubernetes resource creation | Shipped | CRDs, ExternalSecrets, CronJobs, etc. via server-side apply |
 | Kubernetes object deletion on deprovision | Shipped (SDK v0.10.0) | `deprovision()` returns `delete_kubernetes_resources`; deckwatch deletes ServiceAccounts and Jobs in the application's namespace. See [Deleting Kubernetes objects on deprovision](#deleting-kubernetes-objects-on-deprovision) |
 | ServiceAccount binding | Shipped (SDK v0.3.0) | Plugin declares `service_account_name`; deckwatch sets it on the pod template |
+| ServiceAccounts created by deckwatch | Shipped (SDK v0.10.2 for `provision()`) | Plugins ask with `wants_service_account` (`apply()`) or `wants_service_accounts` (`provision()`); deckwatch creates or patches them, but never the namespace's `default`. See [Creating ServiceAccounts](#creating-serviceaccounts) |
 | Plugin dependency resolution | Shipped (SDK v0.4.0) | `metadata()` export, `provides`/`depends_on`, topological sort, output threading |
 | Plugin networking (`allowed_hosts`) | Shipped | Controls which URLs the plugin can reach via extism HTTP host function |
 | Plugin config injection (`config` + `inherit_env_keys`) | Shipped | Static config map + live env var passthrough for rotated credentials |
 | MCP resource-scoped hints | Shipped | Per-group org guidance injected into tool descriptions at `tools/list` time |
+| Agent Skills | Shipped (SDK v0.10.2) | `metadata()` returns `skills`; deckwatch serves them to AI agents over MCP while the plugin is enabled. See [Agent Skills](#agent-skills) |
 | ServiceAccount management UI | Planned | Create/manage ServiceAccounts from the deckwatch UI, not just via plugins |
 | deckwatch UI for plugin management | Shipped | Settings → Plugins |
 
@@ -57,15 +59,16 @@ deckwatch settings PUT
       └─ background task: re-fetch plugins from new config
            update AppState.plugins (atomic swap via RwLock)
 
-deployment create or update (POST /api/:ns/deployments, PATCH /...)
-  └─ apply user-supplied values to Deployment object
+deployment create or update (see "Which writes run plugins" below)
+  └─ build the Deployment from the request (mcp-k8s builds it, behind its
+     guardrails, for MCP create_deployment and update_deployment)
       └─ for each loaded plugin:
            instantiate plugin (fresh WASM instance per call)
            call plugin.apply(PluginContext{namespace, name, annotations, labels})
            merge returned env_vars into primary container (skipping existing names)
            merge returned sidecars into pod spec (skipping existing container names)
            record injected names in deployment annotations
-      └─ apply merged Deployment to Kubernetes API
+      └─ write the merged Deployment to the Kubernetes API, once
 ```
 
 Every call compiles the plugin's WebAssembly before instantiating it. With
@@ -74,6 +77,65 @@ values), compiled code is cached on disk in that directory: each pod compiles
 a plugin binary once, and later calls load it from the cache. Without it,
 every call compiles. A cache directory deckwatch can't use is logged and the
 cache turned off; the cache never makes a plugin call fail.
+
+### Which writes run plugins
+
+Plugins run when deckwatch itself creates or updates a whole Deployment,
+before it is written, so their changes go out in the same write (and the same
+rollout):
+
+| Write | Web UI and REST API | MCP |
+|---|---|---|
+| Create a Deployment | `POST /api/namespaces/{ns}/deployments` | `create_deployment` |
+| Update a Deployment | `PUT /api/namespaces/{ns}/deployments/{name}` | `update_deployment` |
+| A new application's starter Deployment | `POST /api/namespaces/{ns}/applications` with `create_deployment` or `git` | `create_application` (`create_deployment` defaults to true) |
+
+Every one of them runs the same plugin step. The plugins see the
+Deployment's annotations and its pod template's labels, and their results are
+handled the same way: the same env vars, sidecars, init containers, volumes and
+ServiceAccount in the Deployment, the same annotations recording them, the same
+Kubernetes objects and ServiceAccounts applied once the Deployment is written,
+and the same plugin status, Kubernetes Events and events in the response
+(`plugin_events` from the REST API; after the result, inside the
+untrusted-content fence, over MCP).
+
+**Over MCP**, `create_deployment` and `update_deployment` are mcp-k8s's
+typed tools. mcp-k8s still builds the Deployment (for an update, its patch,
+checked with a server-side dry run) and checks it against the
+[guardrails](MCP.md#guardrails) before any plugin runs: a call they refuse
+runs no plugin. Deckwatch then runs the plugins on the result, checks what they
+added against the guardrails too, and writes once, itself. With no plugin
+loaded, the tools are mcp-k8s's, unchanged. (`create_application` is one of
+deckwatch's own tools, which the guardrails don't check.) Some details:
+
+- `create_deployment` takes the opt-in annotations (`annotations`, the
+  Deployment's, which plugins read) and labels (`labels`). `update_deployment`
+  can't change a Deployment's annotations; it runs the plugins with the ones
+  the Deployment has.
+- A Deployment created over MCP gets mcp-k8s's secure defaults before the
+  plugins run. One of them leaves out the ServiceAccount token
+  (`automountServiceAccountToken: false`) when the call names no service
+  account; when a plugin binds the pods to one, deckwatch mounts its token, as
+  the REST API does, unless the call set `automount_service_account_token`.
+- A `service_account`-only `update_deployment` is deckwatch's own patch, which
+  the guardrails don't check, with or without plugins; the plugins run on it
+  too.
+- An update the plugins take part in is retried from the start, plugins
+  included, when the Deployment changes between mcp-k8s's dry run and the write.
+
+**Still without plugins**, until deckwatch runs them from a mutating admission
+webhook (the second step of
+[#283](https://github.com/alexconrey/deckwatch/issues/283)): the YAML editor,
+kubectl, GitOps tools and deckwatch's own image updates after a build, MCP
+`apply_manifest`, cloning and promoting a Deployment, and the actions that
+change one thing (scale, restart, rollback, probes and containers in the UI or
+the REST API, and over MCP `scale_application`, `restart_application`,
+`scale_deployment`, `restart_deployment`, `rollback_deployment`,
+`update_deployment_labels`, `update_deployment_annotations` and
+`update_deployment_affinity`). A Deployment
+changed only these ways gets its plugins' changes the next time one of the
+writes above saves it. Separately, the reconcile loop applies an application's
+provisioned resources to its workloads every 10 seconds.
 
 ### Time limit
 
@@ -282,6 +344,12 @@ kubectl annotate deployment my-app \
 
 **GitOps** — commit the annotation to the deployment manifest in the GitOps repo.
 
+**MCP** — pass it in `create_deployment`'s `annotations`.
+
+Adding an annotation with the YAML editor, kubectl or GitOps doesn't run the
+plugins by itself: they run the next time deckwatch creates or updates the
+Deployment (see [Which writes run plugins](#which-writes-run-plugins)).
+
 ---
 
 ## Annotation tracking
@@ -296,6 +364,33 @@ Deckwatch records what each plugin injected using deployment-level annotations. 
 These annotations are how deckwatch knows what to clean up if a plugin is disabled and the deployment is next updated.
 
 ---
+
+## Creating ServiceAccounts
+
+ServiceAccounts are managed by deckwatch, not by plugins. A plugin that needs one (for example to bind an IAM role through IRSA) asks for it, and deckwatch creates it, or patches the IRSA annotation onto an existing one:
+
+- **`apply()`** returns `wants_service_account` (one): the ServiceAccount the Deployment's pods run as. deckwatch also binds the pods to it, unless the Deployment already uses another non-default ServiceAccount, which it never replaces (it reports a `plugin.policy_rejected` warning instead).
+- **`provision()`** returns `wants_service_accounts` (SDK v0.10.2), one per pod identity the resource needs, such as the application's IRSA account and a bootstrap Job's. Each pod still runs as one ServiceAccount. No pod is bound to them here: the application's pods get theirs from `apply()`, and a Job names its own.
+
+```json
+{
+  "state": { "DB_HOST": "…" },
+  "wants_service_accounts": [
+    { "name": "shop-aws-sa", "irsa_role_arn": "arn:aws:iam::<account>:role/shop" },
+    { "name": "shop-db-bootstrap", "irsa_role_arn": "arn:aws:iam::<account>:role/shop-bootstrap" }
+  ]
+}
+```
+
+How deckwatch handles them:
+
+- Only in the application's namespace (the Deployment's namespace for `apply()`). A request has no namespace field.
+- New ServiceAccounts are labelled `app.kubernetes.io/managed-by: deckwatch`. An existing one keeps its labels and only gets `eks.amazonaws.com/role-arn` set, when `irsa_role_arn` isn't empty.
+- They're created **before** the result's `kubernetes_resources` are applied, so those objects (a Job) can run as one. That holds on provision, refresh, the background re-poll, and Deployment create and update.
+- A failure doesn't fail the request. It's reported as a `plugin.k8s_apply_failed` error event against the plugin, naming the ServiceAccount, on the plugin's status and in the provision or refresh response.
+- Never the namespace's `default` ServiceAccount. Every pod that doesn't name a ServiceAccount runs as `default`, so an IAM role on it would reach all of them. deckwatch refuses a request for `default`, with or without `irsa_role_arn`, and reports a `plugin.policy_rejected` error event against the plugin instead. The plugin's other ServiceAccounts and objects are still handled.
+
+Prefer these requests to a raw `ServiceAccount` in `kubernetes_resources`, which deckwatch server-side applies as the plugin wrote it. The one exception is a raw `default` ServiceAccount: deckwatch refuses it in any namespace, with the same `plugin.policy_rejected` event.
 
 ## Deleting Kubernetes objects on deprovision
 
@@ -329,37 +424,56 @@ The `DELETE …/resources/{plugin}/{resource_id}` response and the MCP tool's re
 
 See [deckwatch-plugin-sdk](https://github.com/alexconrey/deckwatch-plugin-sdk) for the SDK crate and full development guide.
 
+deckwatch reads plugin output with the SDK's own types, at the version pinned in its `Cargo.toml`. Fields from a newer SDK that deckwatch's version doesn't have are ignored.
+
 ### Minimal plugin
 
 ```rust
-use deckwatch_plugin_sdk::{EnvVarSpec, PluginContext, PluginResult};
+use deckwatch_plugin_sdk::{EnvVarSpec, PluginContext, PluginMetadata, PluginResult};
 use extism_pdk::*;
+
+#[plugin_fn]
+pub fn metadata() -> FnResult<Json<PluginMetadata>> {
+    Ok(Json(PluginMetadata {
+        name: "vault".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        description: "Injects VAULT_ADDR into opted-in deployments".into(),
+        ..Default::default()
+    }))
+}
 
 #[plugin_fn]
 pub fn apply(Json(ctx): Json<PluginContext>) -> FnResult<Json<PluginResult>> {
     let mut result = PluginResult::default();
 
-    if ctx.annotations.get("myorg.io/vault").map(|v| v == "enabled").unwrap_or(false) {
-        result.env_vars.push(EnvVarSpec {
-            name: "VAULT_ADDR".into(),
-            value: "https://vault.myorg.internal:8200".into(),
-        });
+    if ctx.annotations.get("myorg.io/vault").map(String::as_str) == Some("enabled") {
+        result
+            .env_vars
+            .push(EnvVarSpec::value("VAULT_ADDR", "https://vault.example.com:8200"));
     }
 
     Ok(Json(result))
 }
 ```
 
+`EnvVarSpec::secret_key_ref` and `EnvVarSpec::config_map_key_ref` build a
+variable that reads a Secret or ConfigMap key instead.
+
 ### Required Cargo.toml settings
 
 ```toml
 [lib]
-crate-type = ["cdylib"]   # produces a WASM module; "rlib" can be added for tests
+crate-type = ["cdylib"]   # produces a WASM module
 
 [dependencies]
 extism-pdk = "1"
-deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.1.0" }
+deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.10.2" }
 ```
+
+Pin the SDK with a `tag`. Keep `crate-type = ["cdylib"]` on its own: with
+`"rlib"` added, `cargo test` on the host fails to link, unless every
+`#[plugin_fn]` is also marked `#[cfg(target_arch = "wasm32")]`. Unit-test the
+logic in plain functions instead (the SDK's README shows how).
 
 ### Required `.cargo/config.toml`
 
@@ -378,6 +492,124 @@ cargo build --release --target wasm32-unknown-unknown
 ### Example repo
 
 [alexconrey/deckwatch-plugin-example](https://github.com/alexconrey/deckwatch-plugin-example) is a reference implementation with both env var and sidecar injection, unit tests, and a GitHub Actions release workflow.
+
+---
+
+## Agent Skills
+
+A plugin can contribute [Agent Skills](https://agentskills.io/specification)
+(SDK v0.10.2): step-by-step instructions an AI agent loads when a task calls
+for them, such as the plugin's provisioning workflow. Deckwatch serves them
+over MCP, next to its own skills, only while the plugin is enabled and loaded
+(see [Skills in MCP.md](MCP.md#skills)), so installations without the plugin
+never see them.
+
+### Writing a skill
+
+Give each skill its own directory in the plugin crate. **The name starts
+with the plugin's `metadata.name` and `-`** (`vault-opt-in` for the `vault`
+plugin): that's the plugin's own name, not the name it's configured under in
+deckwatch's settings, which can differ from one installation to the next.
+
+```text
+my-deckwatch-plugin/
+├── Cargo.toml
+├── skills/
+│   └── vault-opt-in/
+│       ├── SKILL.md
+│       └── references/
+│           └── annotations.md
+└── src/
+    └── lib.rs
+```
+
+`SKILL.md` starts with YAML frontmatter: `name`, equal to the directory name,
+and a `description` that says what the skill does and when to use it, which
+is all an agent sees before it loads the skill.
+
+```markdown
+---
+name: vault-opt-in
+description: Opt a Deployment in to the vault plugin, which adds VAULT_ADDR to its first container. Use when an application needs Vault's address, or a Deployment is missing VAULT_ADDR.
+---
+
+# Opt a Deployment in to Vault
+
+Add the annotation `myorg.io/vault: "enabled"` to the Deployment's
+`metadata.annotations`. Details: [references/annotations.md](references/annotations.md).
+```
+
+Return the skills from `metadata()` with `include_skill!`, which embeds the
+files when the plugin is built (list every file besides `SKILL.md`), and
+check them in a test with `validate_skills()`:
+
+```rust
+use deckwatch_plugin_sdk::{include_skill, PluginMetadata};
+use extism_pdk::*;
+
+#[plugin_fn]
+pub fn metadata() -> FnResult<Json<PluginMetadata>> {
+    Ok(Json(metadata_inner()))
+}
+
+fn metadata_inner() -> PluginMetadata {
+    PluginMetadata {
+        name: "vault".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        skills: vec![include_skill!(
+            "skills/vault-opt-in",
+            ["references/annotations.md"]
+        )],
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skills_are_valid() {
+        assert_eq!(metadata_inner().validate_skills(), Ok(()));
+    }
+}
+```
+
+### The rules
+
+`validate_skills()` checks the rules deckwatch applies when the plugin
+loads:
+
+- the name: lowercase letters, digits and single hyphens, at most 64
+  characters, starting with `<metadata.name>-`, and unique among the
+  plugin's skills;
+- a `SKILL.md` at the root, with `name` and `description` (at most 1,024
+  characters) in its frontmatter;
+- text files only, at relative paths inside the skill (no `..`, no hidden
+  files), at most 512 files;
+- at most 100 KB per file, 400 KB per skill, and 1 MB for all of a plugin's
+  skills, which `metadata()` returns inline.
+
+Deckwatch also parses the frontmatter as YAML (the SDK's check reads only
+`name`, `description` and `compatibility`), so keep it to plain strings.
+
+### What deckwatch does with them
+
+- Each entry of `skills` is read on its own: a malformed one is dropped with
+  a `plugin.output_invalid` warning, and the rest of `metadata()` (config
+  schema, resources, other skills) still loads.
+- A skill that breaks a rule is left out with a `plugin.output_invalid`
+  warning naming every rule it breaks; one named like a built-in skill
+  (a plugin named `deploy` sending `deploy-app`) with `plugin.policy_rejected`.
+  The warnings show on the plugin's status, in the Problems view, and in the
+  MCP `enable_plugin` response.
+- Served at `skill://<name>/SKILL.md` and `skill://<name>/<path>`, with
+  digests of the exact bytes the plugin sent.
+- Built-in skills win a name clash; between plugins, or two configured
+  instances of one plugin, the first in the settings order wins. At most 100
+  skills are served in all.
+- A plugin's skills go away when it's disabled or removed, and change when
+  it's reloaded with a new binary.
 
 ---
 
@@ -407,12 +639,13 @@ resource id, a Kubernetes object, a `retryable` flag and a hint:
 Where they show up:
 
 - **The response of the action that ran the plugin**, warnings included even
-  when it succeeds: `plugin_events` on deployment create and update, and on
-  provision and refresh; `{message, plugin_events,
-  kubernetes_resource_deletions}` from deprovision (the `message` is what the
-  plugin says it did and didn't clean up). A
+  when it succeeds: `plugin_events` on deployment create and update,
+  application create (its starter Deployment), and provision and refresh;
+  `{message, plugin_events, kubernetes_resource_deletions}` from deprovision
+  (the `message` is what the plugin says it did and didn't clean up). A
   `provision()` that fails outright returns 502 with the events. The MCP
-  tools `provision_resource`, `refresh_resource`, `deprovision_resource`,
+  tools `create_deployment`, `update_deployment`, `create_application`,
+  `provision_resource`, `refresh_resource`, `deprovision_resource`,
   `validate_plugin` and `enable_plugin` return them too, inside a fence that
   marks them as untrusted text.
 - **Plugin status**: the current state of every call target (a provisioned
@@ -561,7 +794,8 @@ If a plugin's calls really need longer, raise `DECKWATCH_PLUGIN_CALL_TIMEOUT`.
 
 - Verify the deployment has the annotation the plugin checks for
 - Check that the annotation value matches exactly (case-sensitive, e.g. `"enabled"` not `"true"`)
-- Check the `plugin_events` in the deployment create/update response (the UI shows them after saving), or look for `plugin event:` lines in the deckwatch logs. A `plugin.trap`, `plugin.timeout` or `plugin.output_invalid` code means the plugin failed and was skipped.
+- Check the `plugin_events` in the deployment create/update response (the UI shows them after saving; MCP `create_deployment` and `update_deployment` add them to their result), or look for `plugin event:` lines in the deckwatch logs. A `plugin.trap`, `plugin.timeout` or `plugin.output_invalid` code means the plugin failed and was skipped.
+- Check how the Deployment was last changed: only [some writes](#which-writes-run-plugins) run plugins.
 
 ### Env vars not appearing after update
 
@@ -581,7 +815,8 @@ For developers working on deckwatch itself:
 - **`src/plugin_events.rs`** — turning results and failures into plugin events: normalization, secret masking, caps, the LLM fence and the log rate limit
 - **`src/handlers/settings.rs`** — `PluginConfig` and `PluginSource` types, background refresh on settings PUT
 - **`src/state.rs`** — `AppState.plugins: Arc<RwLock<Vec<LoadedPlugin>>>`
-- **`src/handlers/deployments.rs`** — `apply_plugins()` called in both `create` and `update` handlers
+- **`src/handlers/deployments.rs`** — `run_plugins()`, the plugin step of every Deployment create and update deckwatch writes (it calls `apply_plugins()`); `PluginStep::written()` handles what follows the write
+- **`src/handlers/mcp_deployments.rs`** — MCP `create_deployment` and `update_deployment` with plugins loaded: mcp-k8s's tool runs with its write held back, then `run_plugins()`, then one write
 
 Plugins are instantiated fresh per deployment operation (not pooled). This avoids thread-safety concerns with extism `Plugin` instances and keeps memory bounded since WASM binaries for a single-function plugin are typically 50–200 KB.
 

@@ -23,6 +23,10 @@ use crate::state::AppState;
 /// EKS IRSA annotation key for IAM role binding.
 pub const IRSA_ANNOTATION: &str = "eks.amazonaws.com/role-arn";
 
+/// The ServiceAccount every pod that doesn't name one runs as. Plugins can't
+/// change it: an IRSA role on it would reach every such pod in the namespace.
+pub const DEFAULT_SERVICE_ACCOUNT: &str = "default";
+
 // ── Response types ────────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
@@ -272,16 +276,35 @@ pub async fn delete(
 // ── Plugin SA lifecycle ───────────────────────────────────────────────────────
 
 /// Ensure a ServiceAccount exists in `ns` with the given `name` and optional
-/// IRSA role ARN annotation. Used by the plugin lifecycle after `apply_plugins`
-/// returns a `WantsServiceAccount` — creates if absent, patches if the IRSA
-/// annotation differs. Logs but does not propagate errors so a failing SA
-/// creation never blocks the deployment itself.
+/// IRSA role ARN annotation, for a plugin's `WantsServiceAccount` request
+/// (from `apply()` or `provision()`): creates it if absent (labelled
+/// `app.kubernetes.io/managed-by: deckwatch`), and patches the IRSA annotation
+/// onto an existing one. It refuses [`DEFAULT_SERVICE_ACCOUNT`].
+///
+/// This is only the path for ServiceAccounts a plugin asks for. A raw
+/// ServiceAccount in a plugin's `kubernetes_resources` doesn't come through
+/// here: [`crate::plugins::apply_kubernetes_resources`] server-side applies
+/// it as the plugin wrote it (and refuses `default` too).
+///
+/// Errors are logged and returned; callers report them against the plugin and
+/// never fail the request over them.
 pub async fn ensure_service_account(
     kube_client: &kube::Client,
     ns: &str,
     name: &str,
     irsa_role_arn: &str,
-) {
+) -> Result<(), String> {
+    // `apply_plugin_service_accounts` refuses it before calling this, as a
+    // `plugin.policy_rejected` event; this keeps any other caller from
+    // putting a role on it.
+    if name == DEFAULT_SERVICE_ACCOUNT {
+        tracing::warn!(
+            namespace = ns,
+            "refused a plugin's change to the default ServiceAccount"
+        );
+        return Err("plugins can't change the namespace's default ServiceAccount".to_string());
+    }
+
     let api: kube::Api<ServiceAccount> = kube::Api::namespaced(kube_client.clone(), ns);
 
     let mut annotations: BTreeMap<String, String> = BTreeMap::new();
@@ -311,6 +334,7 @@ pub async fn ensure_service_account(
     match api.create(&PostParams::default(), &sa).await {
         Ok(_) => {
             tracing::info!(namespace = ns, name, irsa_role_arn, "plugin SA created");
+            Ok(())
         }
         Err(kube::Error::Api(e)) if e.code == 409 => {
             // SA exists — patch the IRSA annotation if an ARN was requested.
@@ -331,6 +355,7 @@ pub async fn ensure_service_account(
                             irsa_role_arn,
                             "plugin SA IRSA annotation patched"
                         );
+                        Ok(())
                     }
                     Err(e) => {
                         tracing::error!(
@@ -339,6 +364,7 @@ pub async fn ensure_service_account(
                             error = %e,
                             "plugin SA patch failed"
                         );
+                        Err(format!("patch: {e}"))
                     }
                 }
             } else {
@@ -347,10 +373,12 @@ pub async fn ensure_service_account(
                     name,
                     "plugin SA already exists, no patch needed"
                 );
+                Ok(())
             }
         }
         Err(e) => {
             tracing::error!(namespace = ns, name, error = %e, "plugin SA create failed");
+            Err(format!("create: {e}"))
         }
     }
 }

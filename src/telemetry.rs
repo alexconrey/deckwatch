@@ -21,9 +21,10 @@
 //! from the environment before anything else, those from settings once the
 //! database is read. A change in settings applies at the next restart.
 //!
-//! The resource is `service.name=deckwatch` and `service.version` (the crate
-//! version), unless `OTEL_SERVICE_NAME` or `OTEL_RESOURCE_ATTRIBUTES` say
-//! otherwise. Export is OTLP over HTTP (http/protobuf) through the shared
+//! The resource is `service.name=deckwatch`, `service.version` (the crate
+//! version) and `service.instance.id` (the pod name, see [`resource`]), unless
+//! `OTEL_SERVICE_NAME` or `OTEL_RESOURCE_ATTRIBUTES` say otherwise. Export is
+//! OTLP over HTTP (http/protobuf) through the shared
 //! [`Purpose::Observability`] client, so the extra CA bundle applies (see
 //! [`ObservabilityClient`]).
 //!
@@ -121,9 +122,15 @@ pub enum Notice {
     Error(String),
 }
 
+/// The resource attribute that tells replicas apart. Prometheus's OTLP
+/// receiver turns it into the `instance` label.
+const SERVICE_INSTANCE_ID: &str = "service.instance.id";
+
 /// The resource for every signal: `service.name` (default
-/// [`DEFAULT_SERVICE_NAME`]) and `service.version` (the crate version), plus
-/// what `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` set, which wins.
+/// [`DEFAULT_SERVICE_NAME`]), `service.version` (the crate version) and
+/// `service.instance.id` (default: the pod name, see `default_instance_id`),
+/// plus what `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` set, which
+/// wins.
 pub fn resource() -> Resource {
     let from_env = EnvResourceDetector::new().detect();
     let service_name_set = std::env::var("OTEL_SERVICE_NAME").is_ok_and(|v| !v.trim().is_empty())
@@ -136,7 +143,39 @@ pub fn resource() -> Resource {
         builder =
             builder.with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")));
     }
+    if let Some(id) = default_instance_id(&from_env, |name| std::env::var(name).ok()) {
+        builder = builder.with_attribute(KeyValue::new(SERVICE_INSTANCE_ID, id));
+    }
     builder.build()
+}
+
+/// `service.instance.id`, unless `from_env` (what `OTEL_RESOURCE_ATTRIBUTES`
+/// sets) has one: the pod name (`POD_NAME`, which the chart sets from the
+/// downward API), else `HOSTNAME`, else a random UUID chosen once per process.
+/// Replicas exporting to the same backend need different ids, or their series
+/// overwrite each other. A blank value counts as unset, as it can't tell
+/// replicas apart.
+fn default_instance_id(
+    from_env: &Resource,
+    get: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    static RANDOM: OnceLock<String> = OnceLock::new();
+    let explicit = from_env
+        .get(&Key::new(SERVICE_INSTANCE_ID))
+        .is_some_and(|id| !id.as_str().trim().is_empty());
+    if explicit {
+        return None;
+    }
+    let id = ["POD_NAME", "HOSTNAME"]
+        .into_iter()
+        .filter_map(get)
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            RANDOM
+                .get_or_init(|| uuid::Uuid::new_v4().to_string())
+                .clone()
+        });
+    Some(id)
 }
 
 /// deckwatch's OpenTelemetry pipeline: a provider per signal, behind the
