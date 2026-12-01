@@ -588,6 +588,54 @@ paths:
       tags: [Applications]
       summary: Add a member resource (deployment / cronjob) to the app
       responses: { "200": { description: OK } }
+  /api/namespaces/{ns}/applications/{name}/observability:
+    parameters:
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [Applications]
+      summary: The application's Observability section
+      description: |
+        The PodMonitor of each of the application's Deployments (turned on,
+        changed and off per Deployment with
+        `/api/namespaces/{ns}/deployments/{name}/monitor`), and its
+        OpenTelemetry injection: the settings, where its workloads send each
+        signal (the endpoints in Settings → Observability, never deckwatch's
+        own `OTEL_*` variables), and the injection state of each of its
+        Deployments, StatefulSets and CronJobs. See docs/TRACING.md,
+        "Exporting from your workloads".
+      responses:
+        "200":
+          description: The section
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApplicationObservability" }
+        "404": { description: Unknown application }
+    put:
+      tags: [Applications]
+      summary: Change the application's OpenTelemetry injection
+      description: |
+        Validates and stores the settings, then returns the section. A
+        missing `opentelemetry` keeps the stored settings. Saving only stores
+        them: the reconciler sets or removes the variables within its poll
+        interval (10 s), and the pods of Deployments and StatefulSets whose
+        variables change restart once. Every change is audit-logged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                opentelemetry: { $ref: "#/components/schemas/OtelInjection" }
+      responses:
+        "200":
+          description: The section
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApplicationObservability" }
+        "400": { description: Invalid settings; the message lists every problem }
+        "404": { description: Unknown application }
   /api/namespaces/{ns}/applications/{name}/members/{kind}/{resource_name}:
     parameters:
       - $ref: "#/components/parameters/Namespace"
@@ -697,9 +745,10 @@ paths:
       description: |
         Secrets come back masked on GET; masked values are restored from the
         stored copy. `credentials` and git token bindings are server-managed
-        and ignored here. Omitting `endpoints`, `observability` or `tracing`
-        keeps the stored value. Every endpoint change, OTLP endpoints and the
-        Grafana link included, is written to the audit log.
+        and ignored here. Omitting `endpoints`, `observability`, `tracing` or
+        `mcp_tuning.guardrails` keeps the stored value. Every endpoint change,
+        OTLP endpoints and the Grafana link included, and every MCP guardrail
+        change is written to the audit log.
 
         A plugin's masked `config` values are restored only while it runs the
         same code: when its `source` changes, or its `sha256` pin changes or is
@@ -1568,6 +1617,72 @@ components:
         observability:
           allOf: [{ $ref: "#/components/schemas/ObservabilitySettings" }]
           description: Always present on GET. Omit on PUT to keep the stored endpoints.
+        mcp_tuning: { $ref: "#/components/schemas/McpTuning" }
+
+    McpTuning:
+      type: object
+      description: |
+        MCP settings: guidance appended to tool descriptions (one string per
+        resource group, `global` in the `initialize` instructions), and the
+        guardrails of the Kubernetes tools.
+      properties:
+        global: { type: string }
+        namespaces: { type: string }
+        deployments: { type: string }
+        applications: { type: string }
+        gitops: { type: string }
+        ingresses: { type: string }
+        pods: { type: string }
+        secrets: { type: string }
+        nodes: { type: string }
+        storage: { type: string }
+        plugins: { type: string }
+        guardrails:
+          allOf: [{ $ref: "#/components/schemas/McpGuardrails" }]
+          description: Always present on GET. Omit on PUT to keep the stored guardrails.
+
+    McpGuardrails:
+      type: object
+      description: |
+        Guardrails of the embedded mcp-k8s tools, read on every MCP request
+        (docs/MCP.md, "Guardrails"). Field names are mcp-k8s's. A missing
+        field takes its default.
+      properties:
+        workload_policy:
+          type: string
+          enum: [restrictive, permissive]
+          default: restrictive
+          description: "`permissive` turns every workload guardrail off."
+        exceptions:
+          type: array
+          items:
+            type: string
+            enum: [allow_privileged, allow_privilege_escalation, allow_host_namespaces, allow_host_path, allow_host_ports, allow_unconfined, allow_node_port, allow_load_balancer, allow_external_services, allow_ingress_snippets, allow_rbac_escalation]
+          description: Rules the restrictive policy lets through.
+        allowed_custom_resource_groups:
+          type: array
+          items: { type: string }
+          example: ["cert-manager.io"]
+          description: >-
+            API groups create_custom_resource and update_custom_resource may
+            write (`*`: any). Empty refuses custom resource writes. DNS
+            subdomains; built-in groups are refused (400).
+        allow_privileged_csr:
+          type: boolean
+          default: false
+          description: "approve_csr may approve system:masters and other `system:` identities."
+        apply_manifest_enabled:
+          type: boolean
+          default: true
+          description: apply_manifest is listed and served. It bypasses the workload guardrails.
+        secret_decode_enabled:
+          type: boolean
+          default: false
+          description: get_secret may return Secret values, and get_resource_json a Secret's data.
+        secure_defaults:
+          type: boolean
+          default: true
+          description: The typed create tools fill in runAsNonRoot and the other restricted securityContext defaults.
 
     ObservabilitySettings:
       type: object
@@ -1645,6 +1760,105 @@ components:
           properties:
             value:   { type: string, example: "deckwatch-tempo.deckwatch.svc:4317" }
             message: { type: string }
+
+    OtelInjection:
+      type: object
+      description: OpenTelemetry injection for one application. Off by default.
+      properties:
+        enabled: { type: boolean }
+        service_name:
+          type: string
+          nullable: true
+          description: |
+            `OTEL_SERVICE_NAME` for every workload, at most 255 characters,
+            no control characters; null or empty: each workload's own name.
+        resource_attributes:
+          type: array
+          description: |
+            Added to `OTEL_RESOURCE_ATTRIBUTES` after `k8s.namespace.name`,
+            `k8s.<kind>.name` and `deckwatch.application.name`, in this
+            order. Keys use letters, digits, `.`, `_` and `-`; values are
+            percent-encoded W3C baggage values. At most 32, no repeated key,
+            and none of the attributes deckwatch sets, nor `service.name`.
+          items:
+            type: object
+            required: [key, value]
+            properties:
+              key: { type: string, example: deployment.environment }
+              value: { type: string, example: prod }
+
+    ApplicationObservability:
+      type: object
+      required: [prometheus, opentelemetry]
+      properties:
+        prometheus:
+          type: object
+          required: [available, unavailable_reason, deployments]
+          properties:
+            available:
+              type: boolean
+              description: Prometheus monitoring is on in Settings and the PodMonitor CRD is installed.
+            unavailable_reason: { type: string, nullable: true }
+            deployments:
+              type: array
+              items:
+                type: object
+                required: [deployment, enabled, name, port, path, interval]
+                properties:
+                  deployment: { type: string }
+                  enabled: { type: boolean }
+                  name: { type: string, description: The PodMonitor's name. }
+                  port: { type: string }
+                  path: { type: string }
+                  interval: { type: string }
+        opentelemetry:
+          allOf:
+            - { $ref: "#/components/schemas/OtelInjection" }
+            - type: object
+              properties:
+                otlp_endpoint:
+                  type: string
+                  nullable: true
+                  description: The collector endpoint workloads get, from Settings → Observability.
+                otlp_metrics_endpoint: { type: string, nullable: true }
+                signals:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      signal: { type: string, enum: [traces, metrics, logs] }
+                      endpoint:
+                        type: string
+                        nullable: true
+                        description: Null when the signal is turned off (`OTEL_<SIGNAL>_EXPORTER=none`).
+                workloads:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      kind: { type: string, enum: [Deployment, StatefulSet, CronJob] }
+                      name: { type: string }
+                      container: { type: string, nullable: true, description: The primary container. }
+                      state:
+                        type: string
+                        enum: [injected, pending, "off", foreign]
+                        description: |
+                          pending until the reconciler has applied the settings;
+                          foreign when another deckwatch database set the variables.
+                      injected:
+                        type: array
+                        items: { type: string }
+                        description: The variables deckwatch has set.
+                      kept:
+                        type: array
+                        items: { type: string }
+                        description: Variables deckwatch leaves to the workload, which sets them itself.
+                      exports_itself:
+                        type: boolean
+                        description: |
+                          The workload sets an OTLP endpoint itself, so deckwatch only
+                          sets its service name and resource attributes.
+                workloads_error: { type: string, nullable: true }
 
     EndpointId:
       type: string

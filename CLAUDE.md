@@ -52,6 +52,7 @@ src/                              # Rust backend (library + thin binary)
   telemetry.rs                    # Subscriber + optional OTLP export of deckwatch's
                                   #   own traces/logs/metrics (OTEL_* or settings,
                                   #   docs/TRACING.md); telemetry/endpoints.rs: precedence
+  otel_inject.rs                  # Per-application OTEL_* env injection (reconciler)
   entities/                       # SeaORM entity definitions
     settings.rs                   # settings table (key-value)
     applications.rs               # applications table
@@ -67,11 +68,13 @@ src/                              # Rust backend (library + thin binary)
     gitops.rs                     # GitOps config CRUD (DB-backed)
     logs.rs                       # Log streaming (SSE) + bulk history
     mcp.rs                        # MCP server (JSON-RPC 2.0, 34 deckwatch tools + mcp-k8s)
+    mcp_guardrails.rs             # mcp_tuning.guardrails → mcp-k8s ActionPermissions
     monitoring.rs                 # PodMonitor CRD management
     diagnostics.rs                # AI diagnostic job creation
     ai_fix.rs                     # AI fix job creation
     settings.rs                   # Settings CRUD (DB-backed)
     applications.rs               # Application CRUD + members
+    app_observability.rs          # Application Observability section (PodMonitors, OTel injection)
     promote.rs                    # Cross-namespace promotion
     webhooks.rs                   # Git webhook receiver
     admission.rs                  # K8s validating webhook
@@ -363,9 +366,14 @@ pods, services, ingresses, secrets, configmaps, RBAC, CRDs, etc.):
 
 `submit_agent_feedback` is listed only when agent feedback is enabled in
 settings. Deckwatch also replaces the upstream `update_deployment`,
-`create_pod`, `apply_manifest` and `exec_pod` with its own implementations, and
-intercepts `create_deployment`, `delete_deployment`, `scale_deployment` and
-`restart_deployment` to audit-log them.
+`apply_manifest` and `exec_pod` with its own implementations. Every call,
+deckwatch's or mcp-k8s's, is audit-logged at the MCP choke point.
+
+The mcp-k8s permissions (workload policy, `apply_manifest`, Secret values,
+privileged CSRs, secure defaults) come from the `mcp_tuning.guardrails`
+settings (`src/handlers/mcp_guardrails.rs`), read on every `tools/list` and
+`tools/call`; `tools/list` is built from them (`listed_tools()`), so it never
+lists a tool deckwatch doesn't serve. See "Guardrails" in `docs/MCP.md`.
 
 ## Plugins
 
@@ -380,7 +388,9 @@ plugins.
   or the MCP plugin tools). The WASM comes from a GitHub file or release, a URL,
   or `POST /api/plugins/{name}/upload`. Enabled plugins load at startup and on
   settings changes. They run in extism with WASI disabled, and outbound HTTP is
-  limited to each plugin's `allowed_hosts`.
+  limited to each plugin's `allowed_hosts`. Every call has a time limit,
+  `DECKWATCH_PLUGIN_CALL_TIMEOUT` (60 s by default, 1 to 3600); extism stops a
+  call that runs past it, and the call fails with `plugin.timeout`.
 - **Per deployment:** every loaded plugin's `apply()` runs when a deployment is
   created or updated through the REST API (`POST`/`PUT` handlers in
   `src/handlers/deployments.rs`; MCP `create_deployment` does not run them).
@@ -406,6 +416,18 @@ Key files: `src/plugins.rs` (fetch, execute, merge), `src/handlers/plugins.rs`
 - **Prometheus monitoring**: runtime setting in DB (Settings → Observability)
 - **Container registry**: controlled by `registry.enabled` in Helm values (not settings page)
 - **AI providers**: server-side toggles in DB (Settings → AI Providers)
+- **Per-application OpenTelemetry injection**: off by default; the
+  application's Observability tab (`applications.observability` in the DB).
+  `src/otel_inject.rs`, run by the watcher every cycle, sets the `OTEL_*`
+  variables on the primary container of the application's Deployments,
+  StatefulSets and CronJobs, with the endpoints from Settings → Observability
+  only (never deckwatch's own `OTEL_*` variables). It never overwrites a value
+  the workload sets in its `env` (it can't see `envFrom`), records what it set
+  in the `observability.deckwatch.io/otel-env` annotation, and removes only
+  that.
+  It patches with strategic merge patches conditional on `resourceVersion`,
+  not server-side apply: SSA would delete a user's value when giving up a
+  variable the user edited.
 - **deckwatch's own telemetry**: off unless an OTLP endpoint is set, through
   `OTEL_EXPORTER_OTLP_ENDPOINT` (or a per-signal endpoint, Helm
   `telemetry.otlp.*`) or Settings → Observability (`observability.otlp_endpoint`
@@ -418,7 +440,9 @@ Key files: `src/plugins.rs` (fetch, execute, merge), `src/handlers/plugins.rs`
 - Code logs with `tracing`; libraries in the process (mcp-k8s, extism plugin
   log lines under `extism::pdk`) do the same. `src/logging.rs` holds the
   default filter. With `RUST_LOG` unset, it keeps `deckwatch`, `tower_http`,
-  `mcp_k8s` and `extism::pdk` at info and `opentelemetry` at warn.
+  `mcp_k8s` and `extism::pdk` at info and `opentelemetry` at warn. mcp-k8s's
+  `mcp_k8s::audit` events are never written (`SUPPRESSED_TARGETS`): the MCP
+  audit rows (`src/handlers/mcp_audit.rs`) record those calls.
 - `src/telemetry.rs` builds the subscriber: JSON lines on stdout, plus
   OpenTelemetry layers, each off until its exporter is attached (endpoints
   from the environment at startup, from settings once the DB is read; a

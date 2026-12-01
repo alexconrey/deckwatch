@@ -889,6 +889,31 @@ export interface McpTuning {
   nodes?: string;
   storage?: string;
   plugins?: string;
+  /** GET always returns it; a PUT that omits it keeps the stored value. */
+  guardrails?: McpGuardrails;
+}
+
+export type WorkloadPolicyMode = "restrictive" | "permissive";
+
+/**
+ * Settings → MCP Tuning → Kubernetes tool guardrails (`mcp_tuning.guardrails`):
+ * the switches of the embedded mcp-k8s tools. Field names are mcp-k8s's.
+ */
+export interface McpGuardrails {
+  /** "restrictive" (default): mcp-k8s's workload policy; "permissive": every workload guardrail off. */
+  workload_policy: WorkloadPolicyMode;
+  /** Rules the restrictive policy lets through, by mcp-k8s field name (e.g. "allow_load_balancer"). */
+  exceptions: string[];
+  /** API groups create_/update_custom_resource may write ("*": any). Empty refuses custom resource writes. */
+  allowed_custom_resource_groups: string[];
+  /** approve_csr may approve system:masters and other system: identities. */
+  allow_privileged_csr: boolean;
+  /** apply_manifest is listed and served (default true). It bypasses the workload guardrails. */
+  apply_manifest_enabled: boolean;
+  /** get_secret may return values and get_resource_json a Secret's data (default false). */
+  secret_decode_enabled: boolean;
+  /** The typed create tools fill in runAsNonRoot and friends (default true). */
+  secure_defaults: boolean;
 }
 
 export interface CostSettings {
@@ -957,6 +982,88 @@ export interface UpdateApplicationRequest {
 export interface AddMemberRequest {
   kind: string;
   resource_name: string;
+}
+
+// --- The application's Observability section (src/handlers/app_observability.rs) ---
+
+/** One extra resource attribute; the value is already percent-encoded. */
+export interface ResourceAttribute {
+  key: string;
+  value: string;
+}
+
+/** OpenTelemetry injection settings of one application (off by default). */
+export interface OtelInjectionSettings {
+  enabled: boolean;
+  /** OTEL_SERVICE_NAME for every workload; null: each workload's own name. */
+  service_name: string | null;
+  /** Added to OTEL_RESOURCE_ATTRIBUTES after the attributes deckwatch sets. */
+  resource_attributes: ResourceAttribute[];
+}
+
+export type InjectionState = "injected" | "pending" | "off" | "foreign";
+
+export type InjectedWorkloadKind = "Deployment" | "StatefulSet" | "CronJob";
+
+export interface WorkloadInjection {
+  kind: InjectedWorkloadKind;
+  name: string;
+  /** The primary container, which gets the variables. */
+  container: string | null;
+  /**
+   * injected: carries what it should; pending: the reconciler patches it
+   * within seconds; foreign: another deckwatch database set its variables.
+   */
+  state: InjectionState;
+  /** The variables deckwatch has set on it. */
+  injected: string[];
+  /** Variables deckwatch leaves to the workload, which sets them itself. */
+  kept: string[];
+  /** It sets an OTLP endpoint itself: deckwatch only sets its service name and resource attributes. */
+  exports_itself: boolean;
+}
+
+export interface SignalDestination {
+  signal: OtlpSignal;
+  /** Where the signal goes; null: turned off (OTEL_<SIGNAL>_EXPORTER=none). */
+  endpoint: string | null;
+}
+
+export interface ApplicationOpenTelemetry extends OtelInjectionSettings {
+  /** The endpoints workloads get, from Settings → Observability; null: not set. */
+  otlp_endpoint: string | null;
+  otlp_metrics_endpoint: string | null;
+  signals: SignalDestination[];
+  workloads: WorkloadInjection[];
+  workloads_error: string | null;
+}
+
+/** A Deployment's PodMonitor, or the defaults it would get. */
+export interface DeploymentMonitor {
+  deployment: string;
+  enabled: boolean;
+  /** The PodMonitor's name. */
+  name: string;
+  port: string;
+  path: string;
+  interval: string;
+}
+
+export interface ApplicationPrometheus {
+  /** Prometheus monitoring is on in Settings and the PodMonitor CRD is installed. */
+  available: boolean;
+  unavailable_reason: string | null;
+  deployments: DeploymentMonitor[];
+}
+
+/** GET/PUT /api/namespaces/{ns}/applications/{name}/observability */
+export interface ApplicationObservability {
+  prometheus: ApplicationPrometheus;
+  opentelemetry: ApplicationOpenTelemetry;
+}
+
+export interface ApplicationObservabilityUpdate {
+  opentelemetry?: OtelInjectionSettings;
 }
 
 // --- GitOps Settings types ---

@@ -20,6 +20,7 @@ import type {
   MarketplaceCatalog,
   NodeSummary,
   ObservabilityStatus,
+  OtelInjectionSettings,
   OtlpSignalExport,
   OutboundStatus,
   PluginEventReport,
@@ -136,6 +137,17 @@ function settings(): DeckwatchSettings {
     mcp_tuning: {
       global: "Prefer read-only tools. Confirm before deleting anything.",
       deployments: "Always check metrics before recommending resource changes.",
+      // GET always returns the guardrails: the defaults, plus one exception
+      // and one custom resource API group.
+      guardrails: {
+        workload_policy: "restrictive",
+        exceptions: ["allow_load_balancer"],
+        allowed_custom_resource_groups: ["cert-manager.io"],
+        allow_privileged_csr: false,
+        apply_manifest_enabled: true,
+        secret_decode_enabled: false,
+        secure_defaults: true,
+      },
     },
     marketplace_url: MARKETPLACE_URL,
     observability: {
@@ -1049,6 +1061,17 @@ function monitor(): Record<string, MonitorSettings> {
   };
 }
 
+/** storefront injects OpenTelemetry with one extra attribute; the others don't. */
+function appObservability(): Record<string, OtelInjectionSettings> {
+  return {
+    storefront: {
+      enabled: true,
+      service_name: null,
+      resource_attributes: [{ key: "deployment.environment", value: "prod" }],
+    },
+  };
+}
+
 function history(): Record<string, RevisionSummary[]> {
   return {
     web: [
@@ -1347,6 +1370,10 @@ export interface MockState {
   gitops: Record<string, GitOpsStatus>;
   builds: BuildSummary[];
   monitor: Record<string, MonitorSettings>;
+  /** Each application's OpenTelemetry injection settings; missing = off. */
+  appObservability: Record<string, OtelInjectionSettings>;
+  /** OTEL_* variables a workload sets itself, by workload name. */
+  otelKept: Record<string, string[]>;
   history: Record<string, RevisionSummary[]>;
   revisionYaml: Record<number, string>;
   ingresses: IngressDetail[];
@@ -1396,6 +1423,8 @@ export function createMockState(): MockState {
     gitops: gitops(),
     builds: builds(),
     monitor: monitor(),
+    appObservability: appObservability(),
+    otelKept: { api: ["OTEL_SERVICE_NAME"] },
     history: history(),
     revisionYaml: {
       7: revisionYaml("nginx:1.25", "          resources:\n            requests:\n              cpu: 250m\n"),

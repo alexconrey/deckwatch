@@ -28,6 +28,7 @@ mod logging;
 mod metrics;
 mod migrations;
 mod notifications;
+mod otel_inject;
 pub mod outbound;
 mod plugin_cache;
 mod plugin_events;
@@ -81,6 +82,7 @@ pub async fn run() {
         book_dir = %config.book_dir,
         registry_enabled = config.registry_enabled,
         registry_storage = %config.registry_storage,
+        plugin_call_timeout_secs = config.plugin_call_timeout.as_secs(),
         "starting deckwatch"
     );
 
@@ -164,7 +166,7 @@ pub async fn run() {
         plugin_patch_fingerprints: std::sync::Arc::new(tokio::sync::Mutex::new(
             std::collections::HashMap::new(),
         )),
-        plugin_telemetry: plugin_events::PluginTelemetry::new(config.encryption_key.clone()),
+        plugin_telemetry: plugin_telemetry(&config),
     };
     // Plugin calls cache compiled WebAssembly in DECKWATCH_CACHE_DIR, or
     // nowhere; resolved once, before the first call (src/plugin_cache.rs).
@@ -246,6 +248,13 @@ pub async fn run() {
 
     tracing::info!(%addr, "listening");
     axum::serve(listener, app).await.expect("server error");
+}
+
+/// The plugin telemetry handle for `AppState`. It carries the time limit of
+/// every plugin call (`DECKWATCH_PLUGIN_CALL_TIMEOUT`), which extism enforces
+/// and reports as `plugin.timeout` (#301).
+fn plugin_telemetry(config: &Config) -> plugin_events::PluginTelemetry {
+    plugin_events::PluginTelemetry::new(config.encryption_key.clone(), config.plugin_call_timeout)
 }
 
 /// Plugins get the trace context of their call (`trace_context`), so their
@@ -471,6 +480,7 @@ async fn migrate_configmap_apps_to_db(state: &AppState) {
                 team: Set(String::new()),
                 deployment_name: Set(Some(data.name.clone())),
                 git_config: Set(git_config_json),
+                observability: Set(None),
                 created_at: Set(now),
                 updated_at: Set(now),
             };
