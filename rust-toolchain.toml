@@ -7,6 +7,6 @@
 # while the release image used an older one, so a dependency that raised its
 # minimum Rust version broke the release build without CI noticing.
 [toolchain]
-channel = "1.99"
+channel = "1.100"
 components = ["clippy", "rustfmt"]
 profile = "minimal"
