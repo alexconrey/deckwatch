@@ -24,11 +24,13 @@ pub struct AppState {
     pub settings_namespace: String,
     pub settings_configmap_name: String,
     pub entitlements: std::sync::Arc<crate::license::Entitlements>,
-    /// In-cluster URL of the embedded OCI registry, if enabled. Consumed
-    /// by both the settings handler (auto-populates the built-in
-    /// registries dropdown) and by watcher.rs (decides whether kaniko
-    /// needs `--insecure` for pushes to the local registry).
+    /// URL of the embedded OCI registry, if enabled. Consumed by both the
+    /// settings handler (auto-populates the built-in registries dropdown)
+    /// and by watcher.rs (decides whether Kaniko and crane need plain HTTP).
     pub registry_public_url: Option<String>,
+    /// In-cluster address Kaniko pushes to over plain HTTP, only when
+    /// `DECKWATCH_REGISTRY_INTERNAL_URL` is set (never defaulted to the
+    /// public URL, which is often HTTPS).
     pub registry_internal_url: Option<String>,
     pub registry_enabled: bool,
     /// Per-namespace rate limiter for AI-agent jobs (diagnostics + ai-fix).
@@ -54,7 +56,10 @@ pub struct AppState {
     /// Kubernetes SSA patch when the computed patch hasn't changed since the
     /// last reconcile cycle, preventing spurious API-server traffic.
     /// Cleared whenever the plugin list is refreshed so stale fingerprints
-    /// do not block a fresh config from being applied.
+    /// do not block a fresh config from being applied. OpenTelemetry
+    /// injection (`crate::otel_inject`) keeps its own entries here too,
+    /// under `otel:` keys: the patch it last sent to a workload and the
+    /// object's resulting `resourceVersion`.
     pub plugin_patch_fingerprints: Arc<Mutex<HashMap<String, u64>>>,
     /// Plugin event plumbing shared by every plugin call: the per-plugin log
     /// rate limit, the secret scrubber's decryption key, and the latest load

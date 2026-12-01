@@ -412,7 +412,7 @@ async fn test_update_deployment_service_account_in_schema() {
 }
 
 // ---------------------------------------------------------------------------
-// create_pod — service_account field
+// create_pod — mcp-k8s's, which takes a service account itself
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -432,10 +432,12 @@ async fn test_create_pod_service_account_in_schema() {
         .find(|t| t["name"] == "create_pod")
         .expect("create_pod must be in tools list");
 
+    // mcp-k8s's schema; it also accepts `service_account`, deckwatch's old
+    // argument, as an alias.
     let props = &create_pod["inputSchema"]["properties"];
     assert!(
-        props.get("service_account").is_some(),
-        "create_pod schema must include service_account"
+        props.get("service_account_name").is_some(),
+        "create_pod schema must include service_account_name"
     );
     assert!(
         props.get("env").is_some(),
@@ -524,10 +526,7 @@ fn test_jsonrpc_error_serialize() {
         jsonrpc: "2.0".to_string(),
         id: Some(json!(99)),
         result: None,
-        error: Some(JsonRpcError {
-            code: -32601,
-            message: "Method not found".to_string(),
-        }),
+        error: Some(JsonRpcError::new(-32601, "Method not found")),
     };
 
     let value = serde_json::to_value(&resp).expect("should serialize");
@@ -536,6 +535,17 @@ fn test_jsonrpc_error_serialize() {
     assert!(value.get("result").is_none());
     assert_eq!(value["error"]["code"], -32601);
     assert_eq!(value["error"]["message"], "Method not found");
+    assert!(
+        value["error"].get("data").is_none(),
+        "data field should be omitted when None"
+    );
+
+    // An error's `data` travels with it (the library's JsonRpcError).
+    let unsupported = JsonRpcError::unsupported_protocol_version("2099-01-01", &["2026-07-28"]);
+    let value = serde_json::to_value(&unsupported).expect("should serialize");
+    assert_eq!(value["code"], -32022);
+    assert_eq!(value["data"]["requested"], "2099-01-01");
+    assert_eq!(value["data"]["supported"], json!(["2026-07-28"]));
 }
 
 // ---------------------------------------------------------------------------

@@ -11,8 +11,9 @@ built into the same axum binary. When turned on, deckwatch:
 - Auto-populates a **Deckwatch Registry (local)** entry in the GitOps
   dialog's OCI Registries dropdown so operators don't have to type the
   in-cluster URL by hand.
-- Wires kaniko builds with `--insecure --skip-tls-verify` when the
-  destination points at the embedded registry.
+- Has kaniko push over plain HTTP when the destination is in-cluster or
+  local, and over HTTPS through an ingress otherwise (see
+  [Plain HTTP or HTTPS](#plain-http-or-https)).
 
 The goal is to eliminate the need for an external registry (ECR, Docker
 Hub, GHCR) for local / dev / airgap deployments.
@@ -57,6 +58,8 @@ registry:
 
   # Optional — leave empty to derive `<fullname>-registry.<ns>.svc.cluster.local:5000`
   publicUrl: ""
+  # Optional — in-cluster address kaniko pushes to over plain HTTP
+  internalUrl: ""
 
   # Only enable behind TLS + an auth proxy. No auth in the registry itself.
   ingress:
@@ -82,6 +85,7 @@ registry:
   service:
     port: 5000
   publicUrl: ""
+  internalUrl: ""
   ingress:
     enabled: false
 ```
@@ -141,7 +145,7 @@ dropdown. Pick it, save, and the very next build:
 1. Kaniko is launched with:
    ```
    --destination=<release>-registry.<ns>.svc.cluster.local:5000/<app>:<sha>
-   --insecure --skip-tls-verify
+   --insecure-registry=<release>-registry.<ns>.svc.cluster.local:5000
    ```
 2. Kaniko streams layers to the registry over HTTP.
 3. The manifest lands in the registry, `read_meta` writes a sidecar with
@@ -149,6 +153,38 @@ dropdown. Pick it, save, and the very next build:
    UI within seconds.
 4. Deckwatch patches the target Deployment's container image to the new
    ref, and Kubernetes pulls it from the same registry.
+
+## Plain HTTP or HTTPS
+
+The registry itself serves plain HTTP. Whether a build reaches it over
+plain HTTP or HTTPS depends on the address it pushes to:
+
+| Setup | `publicUrl` | `internalUrl` | Kaniko pushes to | Over |
+|---|---|---|---|---|
+| Chart default | empty (the Service) | empty | the Service | plain HTTP |
+| Ingress with TLS | `registry.example.com` | empty | the ingress | HTTPS |
+| Ingress, push in-cluster | `registry.example.com` | the Service | the Service | plain HTTP |
+| k3d (pulls via NodePort) | `localhost:30500` | the Service | the Service | plain HTTP |
+
+deckwatch uses plain HTTP for `internalUrl`, and for a `publicUrl` that is
+in-cluster or local: a Service name (a single label, or ending in `.svc` or
+`.cluster.local`), `localhost`, or an IP. It takes any other `publicUrl` to
+be an ingress with TLS, and builds push to it over HTTPS. Plain HTTP means
+kaniko's `--insecure-registry`, crane's `--insecure` for the multi-arch
+manifest, and an `http://` URL for the check that a pushed image can be
+pulled before the Deployment is updated.
+
+If your `publicUrl` is a hostname that serves the registry without TLS, set
+`internalUrl`, to the Service or to that same hostname. Builds then push to
+it over plain HTTP.
+
+Don't mark an HTTPS registry insecure, for example with
+`--insecure-registry` in `extra_kaniko_args`. Kaniko then also tries
+`http://` whenever `https://` takes more than 300 ms to answer. If the
+ingress redirects HTTP to HTTPS and `http://` answers first, the layer
+upload is re-sent as a `GET` and the push fails with
+`NAME_UNKNOWN: unknown route`
+([#419](https://github.com/alexconrey/deckwatch/issues/419)).
 
 ## Pushing manually with docker or podman
 

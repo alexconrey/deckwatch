@@ -18,9 +18,9 @@ import type {
   IngressDetail,
   IngressTemplate,
   MarketplaceCatalog,
-  McpActivityResponse,
   NodeSummary,
   ObservabilityStatus,
+  OtelInjectionSettings,
   OtlpSignalExport,
   OutboundStatus,
   PluginEventReport,
@@ -137,9 +137,25 @@ function settings(): DeckwatchSettings {
     mcp_tuning: {
       global: "Prefer read-only tools. Confirm before deleting anything.",
       deployments: "Always check metrics before recommending resource changes.",
+      // GET always returns the guardrails: the defaults, plus one exception
+      // and one custom resource API group.
+      guardrails: {
+        workload_policy: "restrictive",
+        exceptions: ["allow_load_balancer"],
+        allowed_custom_resource_groups: ["cert-manager.io"],
+        allow_privileged_csr: false,
+        apply_manifest_enabled: true,
+        secret_decode_enabled: false,
+        secure_defaults: true,
+      },
     },
     marketplace_url: MARKETPLACE_URL,
-    observability: { otlp_endpoint: COLLECTOR_URL, otlp_metrics_endpoint: "" },
+    observability: {
+      otlp_endpoint: COLLECTOR_URL,
+      otlp_metrics_endpoint: "",
+      grafana_url: GRAFANA_URL,
+      grafana_mcp_dashboard_uid: "",
+    },
   };
 }
 
@@ -147,6 +163,9 @@ function settings(): DeckwatchSettings {
 
 /** The OpenTelemetry Collector deckwatch exports its own traces and logs to. */
 export const COLLECTOR_URL = "http://otel-collector.observability:4318";
+
+/** The Grafana with deckwatch's dashboards, where the MCP activity page links. */
+export const GRAFANA_URL = "https://grafana.example.com";
 
 function fromSettings(signal: "traces" | "logs", base = COLLECTOR_URL): OtlpSignalExport {
   return {
@@ -1042,6 +1061,17 @@ function monitor(): Record<string, MonitorSettings> {
   };
 }
 
+/** storefront injects OpenTelemetry with one extra attribute; the others don't. */
+function appObservability(): Record<string, OtelInjectionSettings> {
+  return {
+    storefront: {
+      enabled: true,
+      service_name: null,
+      resource_attributes: [{ key: "deployment.environment", value: "prod" }],
+    },
+  };
+}
+
 function history(): Record<string, RevisionSummary[]> {
   return {
     web: [
@@ -1260,45 +1290,6 @@ function mcpAudit(): AuditEntry[] {
   ];
 }
 
-/**
- * GET /api/prometheus/mcp_activity: tool calls following a daily curve
- * (busier in UTC working hours), a few errors and denials, and the per-tool
- * totals. Deterministic: no randomness, timestamps end at FIXED_NOW.
- */
-export function mcpActivity(window: string): McpActivityResponse {
-  const { seconds, step } = { "1h": { seconds: 3600, step: 60 }, "7d": { seconds: 604800, step: 1800 } }[window] ?? {
-    seconds: 86400,
-    step: 300,
-  };
-  const n = seconds / step;
-  const at = (i: number) => FIXED_NOW.getTime() - (n - 1 - i) * step * 1000;
-  const load = (t: number) => {
-    const d = new Date(t);
-    const hour = d.getUTCHours() + d.getUTCMinutes() / 60;
-    return 2 + 8 * Math.max(0, Math.sin(((hour - 6) / 12) * Math.PI));
-  };
-  const ok = Array.from({ length: n }, (_, i) => ({ t: at(i), v: Number(load(at(i)).toFixed(2)) }));
-  return {
-    window_seconds: seconds,
-    step_seconds: step,
-    calls_per_minute: [
-      { label: "ok", points: ok },
-      { label: "error", points: ok.map((p, i) => ({ t: p.t, v: i % 37 === 5 ? 0.4 : 0 })) },
-      { label: "denied", points: ok.map((p, i) => ({ t: p.t, v: i % 53 === 11 ? 0.2 : 0 })) },
-    ],
-    apply_manifest_per_minute: [{ label: "ok", points: ok.map((p) => ({ t: p.t, v: Number((p.v / 12).toFixed(3)) })) }],
-    p95_seconds: ok.map((p) => ({ t: p.t, v: Number((0.18 + p.v / 40).toFixed(3)) })),
-    tools: [
-      { tool: "list_pods", calls: 1840, errors: 3, denied: 0, p95_seconds: 0.11 },
-      { tool: "get_deployment", calls: 962, errors: 0, denied: 0, p95_seconds: 0.08 },
-      { tool: "get_pod_logs", calls: 411, errors: 6, denied: 0, p95_seconds: 0.93 },
-      { tool: "apply_manifest", calls: 57.4, errors: 1, denied: 2, p95_seconds: 0.81 },
-      { tool: "exec_pod", calls: 12, errors: 0, denied: 1, p95_seconds: 2.4 },
-      { tool: "delete_pod", calls: 4, errors: 0, denied: 4, p95_seconds: null },
-    ],
-  };
-}
-
 function agentFeedback(): AgentFeedbackItem[] {
   return [
     { id: "fb-001", created_at: ago({ h: 2 }), category: "missing_tool", summary: "No tool to read HPA events", detail: "While diagnosing a scaling issue I needed the HPA event history but only get_hpa exists.", suggested_tool_name: "get_hpa_events", suggested_prompt: "Return the last 20 events for the HPA targeting the deployment.", status: "pending", reviewed_at: null },
@@ -1379,6 +1370,10 @@ export interface MockState {
   gitops: Record<string, GitOpsStatus>;
   builds: BuildSummary[];
   monitor: Record<string, MonitorSettings>;
+  /** Each application's OpenTelemetry injection settings; missing = off. */
+  appObservability: Record<string, OtelInjectionSettings>;
+  /** OTEL_* variables a workload sets itself, by workload name. */
+  otelKept: Record<string, string[]>;
   history: Record<string, RevisionSummary[]>;
   revisionYaml: Record<number, string>;
   ingresses: IngressDetail[];
@@ -1428,6 +1423,8 @@ export function createMockState(): MockState {
     gitops: gitops(),
     builds: builds(),
     monitor: monitor(),
+    appObservability: appObservability(),
+    otelKept: { api: ["OTEL_SERVICE_NAME"] },
     history: history(),
     revisionYaml: {
       7: revisionYaml("nginx:1.25", "          resources:\n            requests:\n              cpu: 250m\n"),

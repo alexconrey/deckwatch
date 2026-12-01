@@ -57,15 +57,16 @@ eachTheme(() => {
   test("mcp activity", async ({ app, page }) => {
     await app.goto("/mcp-activity");
     await expect(page.getByTestId("audit-row")).toHaveCount(4);
-    await expect(page.getByTestId("kpi-calls")).toHaveText("3,286");
+    await expect(page.getByTestId("open-in-grafana")).toBeVisible();
     await app.snap("mcp/activity", { fullPage: true });
   });
 
-  test("mcp activity without prometheus", async ({ app, page, mockState }) => {
-    mockState.features.prometheus = false;
+  test("mcp activity without a grafana url", async ({ app, page, mockState }) => {
+    mockState.settings.observability!.grafana_url = "";
     await app.goto("/mcp-activity");
-    await expect(page.getByTestId("metrics-unavailable")).toBeVisible();
-    await app.snap("mcp/activity-no-prometheus", { fullPage: true });
+    await expect(page.getByTestId("audit-row")).toHaveCount(4);
+    await expect(page.getByTestId("grafana-hint")).toBeVisible();
+    await app.snap("mcp/activity-no-grafana", { fullPage: true });
   });
 
   test("docs page", async ({ app, page }) => {

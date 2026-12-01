@@ -63,6 +63,16 @@ eachTheme(() => {
     }
   });
 
+  test.describe("settings states", () => {
+    test("MCP Tuning with the permissive policy", async ({ app, page }) => {
+      await app.goto("/settings");
+      await section(page, "MCP Tuning");
+      await page.getByTestId("mcp-guardrails").getByRole("button", { name: "Permissive" }).click();
+      await expect(page.getByText("Every workload guardrail is off.", { exact: false })).toBeVisible();
+      await app.snap("settings/mcp-tuning-permissive", { fullPage: true });
+    });
+  });
+
   test.describe("settings dialogs and menus", () => {
     test("default storage class menu", async ({ app, page }) => {
       await app.goto("/settings");
@@ -129,7 +139,11 @@ eachTheme(() => {
       page,
       mockState,
     }) => {
-      mockState.settings.observability = { otlp_endpoint: MOVED_COLLECTOR_URL, otlp_metrics_endpoint: "" };
+      mockState.settings.observability = {
+        ...mockState.settings.observability!,
+        otlp_endpoint: MOVED_COLLECTOR_URL,
+        otlp_metrics_endpoint: "",
+      };
       mockState.observability = pendingObservability();
       await app.goto("/settings");
       await section(page, "Observability");

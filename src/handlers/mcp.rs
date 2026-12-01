@@ -2,6 +2,8 @@
 //!
 //! Exposes deckwatch-specific tools (applications, GitOps, templates)
 //! alongside 160+ generic Kubernetes tools from the mcp-k8s upstream library.
+//! Serves protocol revisions 2026-07-28 and 2025-11-25 side by side
+//! (`handlers::mcp_revision` decides per request).
 //!
 //! Wire up: `POST /mcp` in the public API router.
 
@@ -9,17 +11,19 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::IntoResponse;
 use axum::Json;
 use mcp_k8s::telemetry::{
     self, semconv, ActionClass, ClientInfo, ToolCall, ToolCallSummary, W3cTraceContext,
 };
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
-use serde::{Deserialize, Serialize};
 use tracing::{Instrument, Span};
 
 use super::mcp_audit;
+use super::mcp_deployments;
+use super::mcp_guardrails;
+use super::mcp_revision::{self, Reply, Route};
 use super::mcp_schema;
 use super::mcp_telemetry::{self, DeckwatchTool, RequestContext};
 use crate::audit;
@@ -33,41 +37,21 @@ use crate::state::AppState;
 use sea_orm::sea_query::{Expr, Func};
 
 // ---------------------------------------------------------------------------
-// JSON-RPC 2.0 types
+// JSON-RPC 2.0 types: the mcp-k8s library's, so errors keep their `data`
+// (the supported versions of an unsupported-protocol-version error, ...).
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-pub struct JsonRpcRequest {
-    #[allow(dead_code)]
-    pub jsonrpc: String,
-    pub id: Option<serde_json::Value>,
-    pub method: String,
-    #[serde(default)]
-    pub params: serde_json::Value,
-}
-
-#[derive(Serialize)]
-pub struct JsonRpcResponse {
-    pub jsonrpc: String,
-    pub id: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<JsonRpcError>,
-}
-
-#[derive(Serialize)]
-pub struct JsonRpcError {
-    pub code: i32,
-    pub message: String,
-}
+pub use mcp_k8s::mcp::{
+    error_response, error_response_with, method_not_found, success_response, JsonRpcError,
+    JsonRpcRequest, JsonRpcResponse,
+};
 
 // ---------------------------------------------------------------------------
 // Main handler
 // ---------------------------------------------------------------------------
 
-/// The MCP protocol version deckwatch implements.
-const PROTOCOL_VERSION: &str = "2025-11-25";
+/// The MCP protocol version the `initialize` handshake negotiates.
+const PROTOCOL_VERSION: &str = mcp_k8s::mcp::revision::LEGACY_PROTOCOL_VERSION;
 
 /// The prompts `prompts/list` offers.
 const PROMPTS: &[&str] = &["pre-deployment-check", "deployment-readiness-check"];
@@ -75,13 +59,23 @@ const PROMPTS: &[&str] = &["pre-deployment-check", "deployment-readiness-check"]
 /// `POST /mcp`. Each request runs in one SERVER span (see
 /// `handlers::mcp_telemetry`) and ends with one duration metric event and one
 /// log line.
+///
+/// A request whose `params._meta` carries its protocol version is served
+/// statelessly per 2026-07-28 (`mcp_revision::serve`); every other request,
+/// `initialize` included, exactly as before 2026-07-28 support.
 pub async fn handle_mcp(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
     let start = Instant::now();
+    // Decided before the span: a 2026-07-28 request describes its client
+    // and protocol version itself, and has no session.
+    let route = mcp_revision::route(&request, &headers);
     let mut ctx = RequestContext::from_headers(&headers);
+    if let Route::Modern(meta) = &route {
+        ctx.describe_modern(meta);
+    }
     let span = mcp_telemetry::request_span(
         &request.method,
         span_target(&request),
@@ -102,46 +96,61 @@ pub async fn handle_mcp(
     let request_span = span.clone();
 
     async move {
+        // A tools/call that's dispatched reports its request itself: through
+        // the ToolCall, or with finish_operation when no tool ran.
+        let tool_call_reported =
+            request.method == "tools/call" && matches!(route, Route::Legacy | Route::Modern(_));
         let mut session_id = None;
-        let response = match request.method.as_str() {
-            "notifications/initialized" => None,
-            "initialize" => {
-                let response = handle_initialize(&state, &request).await;
-                if response.error.is_none() {
-                    session_id = Some(start_session(&request, &request_span));
+        let reply = match route {
+            // 2025-11-25: exactly as before 2026-07-28 support.
+            Route::Legacy => Reply::legacy(match request.method.as_str() {
+                "notifications/initialized" => None,
+                "initialize" => {
+                    let response = handle_initialize(&state, &request).await;
+                    if response.error.is_none() {
+                        session_id = Some(start_session(&request, &request_span));
+                    }
+                    Some(response)
                 }
-                Some(response)
+                "ping" => Some(success_response(&request, serde_json::json!({}))),
+                "tools/list" => Some(handle_tools_list(&state, &request).await),
+                "tools/call" => Some(handle_tool_call_in(&state, &request, &ctx).await),
+                "prompts/list" => Some(handle_prompts_list(&request)),
+                "prompts/get" => Some(handle_prompts_get(&request)),
+                _ => Some(method_not_found(&request)),
+            }),
+            Route::Modern(meta) => {
+                let extensions = mcp_revision::extensions(&state).await;
+                mcp_revision::serve(&state, &request, &meta, &ctx, &extensions).await
             }
-            "ping" => Some(success_response(&request, serde_json::json!({}))),
-            "tools/list" => Some(handle_tools_list(&state, &request).await),
-            "tools/call" => Some(handle_tool_call_in(&state, &request, &ctx).await),
-            "prompts/list" => Some(handle_prompts_list(&request)),
-            "prompts/get" => Some(handle_prompts_get(&request)),
-            _ => Some(method_not_found(&request)),
+            Route::Rejected(rejection) => Reply::rejected(&request, rejection),
+            Route::Drop => Reply::dropped(),
         };
 
-        let error = response.as_ref().and_then(|r| r.error.as_ref());
+        let error = reply.response.as_ref().and_then(|r| r.error.as_ref());
         if let Some(error) = error {
             telemetry::record_rpc_status(&request_span, i64::from(error.code));
         }
-        // handle_tool_call reports its request itself: through the ToolCall,
-        // or with finish_operation when no tool ran.
-        if request.method != "tools/call" {
+        if !tool_call_reported {
             let error_type = error.map(|e| e.code.to_string());
             telemetry::finish_operation(&request.method, start.elapsed(), error_type.as_deref());
         }
-        let status = if error.is_some() { "error" } else { "ok" };
+        let status = if reply.failed() { "error" } else { "ok" };
         crate::metrics::record_mcp_request(
             mcp_telemetry::metric_method(&request.method),
             status,
             start.elapsed().as_secs_f64(),
         );
 
-        let Some(response) = response else {
-            return StatusCode::OK.into_response();
+        let Some(response) = reply.response else {
+            return reply.status.into_response();
         };
-        let mut http =
-            ([(header::CONTENT_TYPE, "application/json")], Json(response)).into_response();
+        let mut http = (
+            reply.status,
+            [(header::CONTENT_TYPE, "application/json")],
+            Json(response),
+        )
+            .into_response();
         if let Some(value) = session_id.and_then(|id| HeaderValue::from_str(&id).ok()) {
             http.headers_mut()
                 .insert(mcp_telemetry::SESSION_HEADER, value);
@@ -190,42 +199,38 @@ fn start_session(request: &JsonRpcRequest, span: &Span) -> String {
 // ---------------------------------------------------------------------------
 
 async fn handle_initialize(state: &AppState, request: &JsonRpcRequest) -> JsonRpcResponse {
+    let mut result = serde_json::json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": mcp_revision::capabilities().to_initialize_json(),
+        "serverInfo": mcp_revision::server_info(),
+    });
+    if let Some(instructions) = server_instructions(state).await {
+        result["instructions"] = serde_json::Value::String(instructions);
+    }
+    success_response(request, result)
+}
+
+/// The server instructions: the `initialize` result's `instructions`
+/// (2025-11-25) and the `server/discover` result's (2026-07-28). Built from
+/// the settings on every call, so a change applies to the next request.
+pub(super) async fn server_instructions(state: &AppState) -> Option<String> {
     let loaded = settings::load_settings_from_db(state).await;
     let tuning = loaded.mcp_tuning;
     let agent_feedback_enabled = loaded.agent_feedback_enabled;
 
-    let mut result = serde_json::json!({
-        "protocolVersion": PROTOCOL_VERSION,
-        "capabilities": { "tools": {}, "prompts": {} },
-        "serverInfo": { "name": "deckwatch", "version": env!("CARGO_PKG_VERSION") }
-    });
-
-    let mut instructions_parts: Vec<String> = Vec::new();
-
+    // Clients cut long instructions (Claude Code keeps the first 2,048
+    // characters), so the fixed rules and the pointers to the skills come
+    // first, then the operator's global guidance, then the Kubernetes tool
+    // guidance, the plugin blocks and agent feedback. See
+    // `handlers::mcp_skills` for the text.
+    let mut instructions_parts: Vec<String> = vec![
+        super::mcp_skills::RULES.to_string(),
+        super::mcp_skills::SKILL_POINTERS.to_string(),
+    ];
     if let Some(global) = tuning.global.filter(|s| !s.is_empty()) {
         instructions_parts.push(global);
     }
-
-    // Fixed operational guidance — always injected, not admin-configurable.
-    // These are constants derived from platform architecture decisions, not
-    // per-environment preferences.
-    let fixed_guidance = [
-        "Before recommending CPU or memory limit increases for any deployment, \
-         always check actual resource utilization first using the get_metrics tool. \
-         Do not recommend increases based on deployment config alone.",
-        "When configuring GitOps (set_gitops), always use HTTPS repository URLs. \
-         Do not use SSH URLs (git@). HTTPS is required for credential-based auth \
-         in this environment.",
-        "Secrets are namespace-scoped. Do not reference or reuse secrets from other \
-         namespaces. If an application needs third-party API credentials, it must have \
-         its own secret in its own namespace.",
-        "When the AWS RDS plugin is enabled for an application, do not add IRSA annotations \
-         (eks.amazonaws.com/role-arn) to service accounts manually. The plugin manages \
-         service account creation and annotation automatically via provision_resource.",
-    ];
-    for guidance in &fixed_guidance {
-        instructions_parts.push(guidance.to_string());
-    }
+    instructions_parts.push(super::mcp_skills::KUBERNETES_TOOLS.to_string());
 
     // Inject per-plugin MCP tuning blocks from admin-saved values.
     {
@@ -271,68 +276,92 @@ async fn handle_initialize(state: &AppState, request: &JsonRpcRequest) -> JsonRp
         );
     }
 
-    if !instructions_parts.is_empty() {
-        result["instructions"] = serde_json::Value::String(instructions_parts.join("\n\n"));
-    }
-
-    success_response(request, result)
+    (!instructions_parts.is_empty()).then(|| instructions_parts.join("\n\n"))
 }
 
 // ---------------------------------------------------------------------------
 // tools/list — upstream mcp-k8s tools + deckwatch-specific tools
 // ---------------------------------------------------------------------------
 
-async fn handle_tools_list(state: &AppState, request: &JsonRpcRequest) -> JsonRpcResponse {
+pub(super) async fn handle_tools_list(
+    state: &AppState,
+    request: &JsonRpcRequest,
+) -> JsonRpcResponse {
     let loaded = settings::load_settings_from_db(state).await;
     let tuning = loaded.mcp_tuning;
-    let agent_feedback_enabled = loaded.agent_feedback_enabled;
+    let perms = mcp_permissions(&tuning);
 
-    let mut tools = mcp_k8s::mcp::tool_definitions(&mcp_permissions());
-    tools.extend(mcp_k8s::resources::all_tool_definitions());
-    tools.extend(deckwatch_tool_definitions());
-
-    if agent_feedback_enabled {
-        tools.push(agent_feedback_tool_definition());
-    }
-
-    // Replace mcp-k8s update_deployment and create_pod with deckwatch's
-    // enhanced versions that add service_account support.
-    tools.retain(|t| {
-        !matches!(
-            t.get("name").and_then(|n| n.as_str()),
-            Some("update_deployment") | Some("create_pod")
-        )
-    });
-    tools.push(enhanced_update_deployment_tool_definition());
-    tools.push(enhanced_create_pod_tool_definition());
-
-    // Replace the upstream apply_manifest definition with one that clearly
-    // documents YAML/JSON support (the upstream only accepts JSON silently).
-    tools.retain(|t| t.get("name").and_then(|n| n.as_str()) != Some("apply_manifest"));
-    tools.push(apply_manifest_tool_definition());
-
-    // Replace the upstream exec_pod definition; our implementation is non-interactive
-    // and returns collected output rather than attempting a WebSocket upgrade.
-    tools.retain(|t| t.get("name").and_then(|n| n.as_str()) != Some("exec_pod"));
-    tools.push(exec_pod_tool_definition());
-
-    let tools = tools
+    let tools = listed_tools(&perms, loaded.agent_feedback_enabled)
         .into_iter()
         .map(|t| inject_mcp_hint(t, &tuning))
         .collect::<Vec<_>>();
     success_response(request, serde_json::json!({ "tools": tools }))
 }
 
-/// deckwatch's `apply_manifest`: like mcp-k8s's, but YAML is accepted too.
+/// The tools `tools/list` offers under `perms`, each once: the mcp-k8s
+/// tools `tool_definitions` allows (so `apply_manifest` only while it is on),
+/// less the ones deckwatch doesn't serve
+/// ([`mcp_guardrails::is_unserved`]), with deckwatch's definitions of the
+/// mcp-k8s tools it replaces or serves itself, then deckwatch's own tools.
+pub(super) fn listed_tools(
+    perms: &mcp_k8s::permissions::ActionPermissions,
+    agent_feedback_enabled: bool,
+) -> Vec<serde_json::Value> {
+    let own = deckwatch_tool_definitions();
+    let own_names: std::collections::HashSet<String> = own
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    let mut tools: Vec<serde_json::Value> = mcp_k8s::mcp::tool_definitions(perms)
+        .into_iter()
+        .filter_map(|tool| {
+            let name = tool["name"].as_str()?;
+            if mcp_guardrails::is_unserved(name) || own_names.contains(name) {
+                return None;
+            }
+            Some(match name {
+                // service_account support on the patch
+                "update_deployment" => enhanced_update_deployment_tool_definition(),
+                // YAML as well as JSON
+                "apply_manifest" => apply_manifest_tool_definition(),
+                // non-interactive, string command
+                "exec_pod" => exec_pod_tool_definition(),
+                _ => tool,
+            })
+        })
+        .collect();
+    tools.extend(own);
+    if agent_feedback_enabled {
+        tools.push(agent_feedback_tool_definition());
+    }
+    // Point the tools of common tasks at their skill.
+    tools
+        .into_iter()
+        .map(super::mcp_skills::with_skill_hint)
+        .collect()
+}
+
+/// deckwatch's `apply_manifest`: mcp-k8s's, with YAML accepted too. It
+/// keeps mcp-k8s's warnings and its `destructiveHint`, so MCP clients ask
+/// the user before each call.
 fn apply_manifest_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "apply_manifest",
-        "description": "Apply a Kubernetes manifest. Accepts YAML or JSON. Equivalent to kubectl apply -f.",
+        "description": "Raw server-side apply of an arbitrary Kubernetes manifest, given as YAML or JSON (like kubectl apply -f). UNRESTRICTED: unlike every other write tool it skips the workload guardrails, so it can create privileged pods, hostPath mounts, RBAC bindings, webhooks, CRDs and any other kind. Only the namespace allowlist still applies. Only call it when the user has explicitly asked for this manifest to be applied: show them the complete manifest and get their confirmation first. Never choose it yourself in place of a typed create_*/update_* tool, and never use it to get around a rejection from another tool. Returns the applied object's metadata (name, namespace, kind, resource_version).",
+        // MCP tool annotations, as mcp-k8s sets them: clients such as Claude
+        // Code ask the user before running a destructive tool.
+        "annotations": {
+            "title": "Apply raw manifest (unrestricted)",
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
-                "namespace": { "type": "string", "description": "Target namespace (uses manifest namespace if not specified)" },
-                "manifest": { "type": "string", "description": "Kubernetes manifest in YAML or JSON format" }
+                "manifest": { "type": "string", "description": "The Kubernetes manifest, as YAML or JSON" },
+                "namespace": { "type": "string", "description": "Target namespace for a namespaced kind. Fills metadata.namespace when the manifest has none; if both are set they must match. Subject to the namespace allowlist." }
             },
             "required": ["manifest"],
             "additionalProperties": false
@@ -365,12 +394,21 @@ fn exec_pod_tool_definition() -> serde_json::Value {
 pub(super) fn served_tool_definitions() -> Vec<serde_json::Value> {
     let mut tools = native_tool_definitions();
     tools.extend([
+        create_deployment_tool_definition(),
         enhanced_update_deployment_tool_definition(),
-        enhanced_create_pod_tool_definition(),
         apply_manifest_tool_definition(),
         exec_pod_tool_definition(),
     ]);
     tools
+}
+
+/// `create_deployment` is mcp-k8s's: deckwatch serves it to run plugins,
+/// with the same definition.
+fn create_deployment_tool_definition() -> serde_json::Value {
+    mcp_k8s::resources::deployment::tool_definitions()
+        .into_iter()
+        .find(|tool| tool["name"] == "create_deployment")
+        .unwrap_or_default()
 }
 
 /// The definitions of deckwatch's native tools: every tool it serves itself
@@ -1068,12 +1106,40 @@ async fn handle_tool_call(state: &AppState, request: &JsonRpcRequest) -> JsonRpc
     handle_tool_call_in(state, request, &RequestContext::default()).await
 }
 
-/// `tools/call`, with what the HTTP request said (session, trace id).
+/// `tools/call`, with what the HTTP request said (session, trace id). On
+/// 2025-11-25 a tool's failure, and an unknown tool, is a JSON-RPC error
+/// (`-32000`), as it has always been.
 async fn handle_tool_call_in(
     state: &AppState,
     request: &JsonRpcRequest,
     ctx: &RequestContext,
 ) -> JsonRpcResponse {
+    let result = run_tool_call(state, request, ctx)
+        .await
+        .unwrap_or_else(|| Err(unknown_tool(request)));
+    match result {
+        Ok(text) => success_response(
+            request,
+            serde_json::json!({ "content": [{ "type": "text", "text": text }] }),
+        ),
+        Err(e) => error_response(request, -32000, &e),
+    }
+}
+
+/// The error text for a `tools/call` naming a tool deckwatch doesn't serve.
+pub(super) fn unknown_tool(request: &JsonRpcRequest) -> String {
+    let tool_name = request.params["name"].as_str().unwrap_or("");
+    format!("Unknown tool: {tool_name}")
+}
+
+/// Run a `tools/call` (both revisions): the tool's output or error,
+/// sanitized and with deckwatch's setting hints, or `None` if no tool by
+/// that name ran (reported as an unknown tool).
+pub(super) async fn run_tool_call(
+    state: &AppState,
+    request: &JsonRpcRequest,
+    ctx: &RequestContext,
+) -> Option<Result<String, String>> {
     let params = &request.params;
     let tool_name = params["name"].as_str().unwrap_or("");
     let args = &params["arguments"];
@@ -1087,14 +1153,14 @@ async fn handle_tool_call_in(
     };
     // No tool ran, so nothing reported the request yet. The client's tool
     // name stays out of telemetry: it is unbounded input.
-    let result = result.unwrap_or_else(|| {
+    let Some(result) = result else {
         telemetry::finish_operation(
             semconv::TOOLS_CALL,
             start.elapsed(),
             Some(semconv::error_type::UNKNOWN_TOOL),
         );
-        Err(format!("Unknown tool: {tool_name}"))
-    });
+        return None;
+    };
 
     // Apply prompt-injection sanitization to pod log content before it is
     // embedded in the MCP response and potentially fed into an LLM context.
@@ -1109,14 +1175,8 @@ async fn handle_tool_call_in(
     } else {
         result
     };
-
-    match result {
-        Ok(text) => success_response(
-            request,
-            serde_json::json!({ "content": [{ "type": "text", "text": text }] }),
-        ),
-        Err(e) => error_response(request, -32000, &e),
-    }
+    // mcp-k8s's refusals name its server's flags; add the deckwatch setting.
+    Some(result.map_err(mcp_guardrails::with_setting_hint))
 }
 
 /// `get_events` output inside the untrusted-content fence, one line per
@@ -1131,7 +1191,7 @@ fn fence_events(text: &str) -> String {
 
 tokio::task_local! {
     /// Set by [`mcp_k8s_tool`] when a deckwatch tool hands its call to
-    /// mcp-k8s, which counts it in `mcp_k8s_tool_calls_total`.
+    /// mcp-k8s: `deckwatch_mcp_tool_calls_total` leaves the call out.
     static DELEGATED: Cell<bool>;
 }
 
@@ -1150,7 +1210,10 @@ struct Denial {
 ///   tool enforces it too; checking here records the refusal as a denial,
 ///   for reads as well, and covers tools that might miss it.
 /// - mcp-k8s's permission settings, for mcp-k8s tools (including the ones
-///   deckwatch intercepts): the same `ActionPermissions` mcp-k8s checks.
+///   deckwatch intercepts): the same `ActionPermissions` mcp-k8s checks,
+///   which turn `apply_manifest` off when the setting says so.
+///
+/// The workload policy runs inside mcp-k8s, on the object a tool builds.
 fn guardrail(
     state: &AppState,
     perms: &mcp_k8s::permissions::ActionPermissions,
@@ -1172,10 +1235,12 @@ fn guardrail(
     if telemetry::is_known_tool(tool) {
         if let Some(rule) = perms.denied_by(tool) {
             let action = mcp_k8s::permissions::ActionPermissions::action_for_tool(tool);
-            return Some(Denial {
-                rule,
-                message: format!("action '{action}' is not allowed on this tool: {tool}"),
-            });
+            let message = if tool == "apply_manifest" && !perms.apply_manifest_enabled {
+                mcp_guardrails::apply_manifest_disabled()
+            } else {
+                format!("action '{action}' is not allowed on this tool: {tool}")
+            };
+            return Some(Denial { rule, message });
         }
     }
     None
@@ -1203,7 +1268,8 @@ async fn call_tool(
         &mcp_telemetry::telemetry_arguments(name, args),
         action,
     );
-    let denial = guardrail(state, &mcp_permissions(), name, args, call.summary());
+    let perms = current_mcp_permissions(state).await;
+    let denial = guardrail(state, &perms, name, args, call.summary());
     let audit = mcp_audit::audited(action, denial.is_some()).then(|| {
         let mut record = mcp_audit::CallRecord::new(name, own, action, call.summary(), args, ctx);
         if let Some(denial) = &denial {
@@ -1240,7 +1306,7 @@ async fn call_tool(
                     }),
                     None => {
                         Box::pin(mcp_k8s::mcp::handle_tool(
-                            &mcp_k8s_client(state),
+                            &mcp_k8s_client(state, &perms),
                             name,
                             args,
                         ))
@@ -1269,8 +1335,9 @@ async fn call_tool(
         });
     }
     // deckwatch_mcp_tool_calls_total counts the calls deckwatch served
-    // itself; mcp_k8s_tool_calls_total counts the ones mcp-k8s ran,
-    // including those a deckwatch tool handed to it.
+    // itself, as it always has. mcp-k8s counted the ones it ran in its own
+    // Prometheus metrics until 0.8 removed them. The duration metric
+    // reported through `call` (exported over OTLP) covers every call.
     if !delegated {
         let status = if result.is_ok() { "ok" } else { "error" };
         crate::metrics::record_mcp_tool_call(name, status, start.elapsed().as_secs_f64());
@@ -1320,9 +1387,10 @@ async fn dispatch_deckwatch_tool(
         "deprovision_resource" => tool_deprovision_resource(state, args).await,
         "refresh_resource" => tool_refresh_resource(state, args).await,
         "submit_agent_feedback" => tool_submit_agent_feedback(state, args).await,
-        // Intercept update_deployment and create_pod to add service_account support.
+        // Intercept create_deployment and update_deployment to run plugins
+        // (and, on update, to add service_account support).
+        "create_deployment" => tool_mcp_create_deployment(state, args).await,
         "update_deployment" => tool_mcp_update_deployment(state, args).await,
-        "create_pod" => tool_mcp_create_pod(state, args).await,
         // Intercept apply_manifest to accept YAML or JSON (upstream only handles JSON).
         "apply_manifest" => tool_mcp_apply_manifest(state, args).await,
         // Intercept exec_pod to avoid WebSocket upgrade failures in MCP context.
@@ -1331,18 +1399,45 @@ async fn dispatch_deckwatch_tool(
     }
 }
 
-/// The mcp-k8s permission settings for MCP calls: one place to build them
-/// (SEC-4/SEC-24 will make them configurable). Today every action is allowed.
-fn mcp_permissions() -> mcp_k8s::permissions::ActionPermissions {
-    mcp_k8s::permissions::ActionPermissions::default()
+/// The mcp-k8s permission settings for MCP calls, from the guardrail
+/// settings (Settings → MCP Tuning, `mcp_tuning.guardrails`): every action
+/// allowed, the workload policy, `apply_manifest` and Secret values as set
+/// there. `tools/list` and every `tools/call` build them from the settings
+/// they read, so a change applies to the next request.
+fn mcp_permissions(tuning: &settings::McpTuning) -> mcp_k8s::permissions::ActionPermissions {
+    tuning.effective_guardrails().permissions()
+}
+
+/// [`mcp_permissions`] from the stored settings, read on every tool call
+/// from the database only (no Kubernetes API call). Never saved: the
+/// defaults. Unreadable: the defaults with `apply_manifest` off, so a
+/// database problem never relaxes a guardrail.
+async fn current_mcp_permissions(state: &AppState) -> mcp_k8s::permissions::ActionPermissions {
+    match settings::load_stored_settings(&state.db).await {
+        Ok(stored) => mcp_permissions(&stored.map(|s| s.mcp_tuning).unwrap_or_default()),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "can't read the MCP guardrail settings; using the defaults with apply_manifest off"
+            );
+            mcp_guardrails::McpGuardrails {
+                apply_manifest_enabled: false,
+                ..Default::default()
+            }
+            .permissions()
+        }
+    }
 }
 
 /// An mcp-k8s client for one call, with deckwatch's namespace allowlist.
-fn mcp_k8s_client(state: &AppState) -> mcp_k8s::K8sClient {
+fn mcp_k8s_client(
+    state: &AppState,
+    perms: &mcp_k8s::permissions::ActionPermissions,
+) -> mcp_k8s::K8sClient {
     mcp_k8s::K8sClient::new(
         state.kube_client.clone(),
         state.allowed_namespaces.clone(),
-        mcp_permissions(),
+        perms.clone(),
     )
 }
 
@@ -1683,7 +1778,9 @@ async fn tool_create_application(
     .await
     .map_err(|e| format!("{e}"))?;
 
-    let (_status, Json(detail)) = result;
+    // The plugins ran on the starter Deployment, if there is one.
+    let (_status, Json(created)) = result;
+    let (detail, plugin_events) = (created.application, created.plugin_events);
 
     if let Some(host) = args["ingress_host"].as_str() {
         let template = args["ingress_template"].as_str().map(|s| s.to_string());
@@ -1709,7 +1806,8 @@ async fn tool_create_application(
         .await;
     }
 
-    serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())
+    let text = serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())?;
+    Ok(with_plugin_output(text, &plugin_events))
 }
 
 async fn tool_configure_gitops(
@@ -2772,7 +2870,10 @@ fn validated_env_var(e: &crate::plugins::EnvVarSpec) -> serde_json::Value {
 
 /// Append what plugins reported to a tool result, inside the untrusted-content
 /// fence. Plugin text never goes into the JSON part of a result.
-fn with_plugin_output(text: String, events: &[crate::plugin_events::PluginEventReport]) -> String {
+pub(super) fn with_plugin_output(
+    text: String,
+    events: &[crate::plugin_events::PluginEventReport],
+) -> String {
     if events.is_empty() {
         return text;
     }
@@ -2950,17 +3051,30 @@ async fn tool_refresh_resource(
 // ── mcp-k8s tools deckwatch intercepts ──
 
 /// Hand a call of an intercepted tool to mcp-k8s. Inside
-/// [`call_tool`], mcp-k8s reports into the running `ToolCall` and
-/// counts the call in `mcp_k8s_tool_calls_total`.
+/// [`call_tool`], mcp-k8s reports into the running `ToolCall`.
 async fn mcp_k8s_tool(
     state: &AppState,
     tool_name: &str,
     args: &serde_json::Value,
 ) -> Result<String, String> {
     let _ = DELEGATED.try_with(|delegated| delegated.set(true));
-    mcp_k8s::mcp::handle_tool(&mcp_k8s_client(state), tool_name, args)
+    let perms = current_mcp_permissions(state).await;
+    mcp_k8s::mcp::handle_tool(&mcp_k8s_client(state, &perms), tool_name, args)
         .await
         .unwrap_or_else(|| Err(format!("unknown tool: {tool_name}")))
+}
+
+/// mcp-k8s's `create_deployment`, with deckwatch's plugin step when any
+/// plugin is loaded (see `mcp_deployments`).
+async fn tool_mcp_create_deployment(
+    state: &AppState,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    if state.plugins.read().await.is_empty() {
+        return mcp_k8s_tool(state, "create_deployment", args).await;
+    }
+    let perms = current_mcp_permissions(state).await;
+    mcp_deployments::create(state, &perms, args).await
 }
 
 async fn tool_mcp_update_deployment(
@@ -2986,13 +3100,6 @@ async fn tool_mcp_update_deployment(
         || args.get("readiness_probe").is_some()
         || args.get("startup_probe").is_some();
 
-    let result = if has_other_updates {
-        // Let mcp-k8s handle the standard fields; extra keys are ignored.
-        Some(mcp_k8s_tool(state, "update_deployment", args).await?)
-    } else {
-        None
-    };
-
     if service_account.is_none() && !has_other_updates {
         return Err(
             "At least one field must be provided: image, replicas, env, env_from, command, \
@@ -3001,6 +3108,30 @@ async fn tool_mcp_update_deployment(
                 .to_string(),
         );
     }
+
+    // With plugins loaded, the update is one write with the plugins' changes
+    // added: through mcp-k8s's checks, which take `service_account` as its
+    // service_account_name, or, for a ServiceAccount alone, deckwatch's own
+    // patch, as below.
+    if !state.plugins.read().await.is_empty() {
+        let perms = current_mcp_permissions(state).await;
+        let update = match &service_account {
+            Some(sa) if !has_other_updates => mcp_deployments::Update::ServiceAccount {
+                namespace: ns,
+                name,
+                service_account: sa,
+            },
+            _ => mcp_deployments::Update::McpK8s(args),
+        };
+        return mcp_deployments::update(state, &perms, update).await;
+    }
+
+    let result = if has_other_updates {
+        // Let mcp-k8s handle the standard fields; extra keys are ignored.
+        Some(mcp_k8s_tool(state, "update_deployment", args).await?)
+    } else {
+        None
+    };
 
     // Patch serviceAccountName if requested.
     if let Some(ref sa) = service_account {
@@ -3020,86 +3151,6 @@ async fn tool_mcp_update_deployment(
     }
 
     Ok(result.unwrap_or_else(|| format!("Deployment {name} updated in namespace {ns}")))
-}
-
-async fn tool_mcp_create_pod(state: &AppState, args: &serde_json::Value) -> Result<String, String> {
-    use k8s_openapi::api::core::v1::{Container, EnvVar, Pod, PodSpec};
-    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-    use kube::api::PostParams;
-    use std::collections::BTreeMap;
-
-    let service_account = args["service_account"].as_str().map(|s| s.to_string());
-
-    // If no service_account is needed, delegate entirely to mcp-k8s.
-    if service_account.is_none() {
-        return mcp_k8s_tool(state, "create_pod", args).await;
-    }
-
-    let ns = args["namespace"].as_str().ok_or("namespace is required")?;
-    let name = args["name"].as_str().ok_or("name is required")?;
-    let image = args["image"].as_str().ok_or("image is required")?;
-    let command: Option<Vec<String>> = args
-        .get("command")
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let restart_policy = args["restart_policy"]
-        .as_str()
-        .unwrap_or("Never")
-        .to_string();
-
-    let env: Option<Vec<EnvVar>> = args.get("env").and_then(|v| {
-        v.as_object().map(|map| {
-            map.iter()
-                .map(|(k, val)| EnvVar {
-                    name: k.clone(),
-                    value: val.as_str().map(|s| s.to_string()),
-                    ..Default::default()
-                })
-                .collect()
-        })
-    });
-
-    let mut labels = BTreeMap::new();
-    labels.insert("app".to_string(), name.to_string());
-    labels.insert(
-        "app.kubernetes.io/managed-by".to_string(),
-        "deckwatch".to_string(),
-    );
-
-    let pod = Pod {
-        metadata: ObjectMeta {
-            name: Some(name.to_string()),
-            namespace: Some(ns.to_string()),
-            labels: Some(labels),
-            ..Default::default()
-        },
-        spec: Some(PodSpec {
-            service_account_name: service_account,
-            containers: vec![Container {
-                name: name.to_string(),
-                image: Some(image.to_string()),
-                command,
-                env,
-                ..Default::default()
-            }],
-            restart_policy: Some(restart_policy),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-
-    // Use state.pods_api() to enforce the namespace allowlist.
-    let pods_api = state.pods_api(ns).map_err(|e| e.to_string())?;
-    let created = pods_api
-        .create(&PostParams::default(), &pod)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let result = serde_json::json!({
-        "name": created.metadata.name,
-        "namespace": ns,
-        "phase": created.status.as_ref().and_then(|s| s.phase.clone()).unwrap_or_else(|| "Pending".to_string()),
-    });
-    serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
 }
 
 fn enhanced_update_deployment_tool_definition() -> serde_json::Value {
@@ -3183,27 +3234,6 @@ fn enhanced_update_deployment_tool_definition() -> serde_json::Value {
                 "service_account": { "type": "string", "description": "Service account name to assign to the deployment's pod template (optional)" }
             },
             "required": ["namespace", "name"],
-            "additionalProperties": false
-        }
-    })
-}
-
-fn enhanced_create_pod_tool_definition() -> serde_json::Value {
-    serde_json::json!({
-        "name": "create_pod",
-        "description": "Create a standalone pod. Useful for debugging, one-shot tasks, or running a quick container. Supports assigning a service account.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "namespace": { "type": "string", "description": "Kubernetes namespace" },
-                "name": { "type": "string", "description": "Pod name" },
-                "image": { "type": "string", "description": "Container image" },
-                "command": { "type": "array", "items": { "type": "string" }, "description": "Command to run (optional)" },
-                "env": { "type": "object", "description": "Environment variables as key-value string pairs (optional)", "additionalProperties": { "type": "string" } },
-                "restart_policy": { "type": "string", "description": "Restart policy (default: Never)", "enum": ["Never", "Always", "OnFailure"] },
-                "service_account": { "type": "string", "description": "Service account name to assign to the pod (optional)" }
-            },
-            "required": ["namespace", "name", "image"],
             "additionalProperties": false
         }
     })
@@ -3399,7 +3429,7 @@ async fn tool_submit_agent_feedback(
 // prompts/list + prompts/get
 // ---------------------------------------------------------------------------
 
-fn handle_prompts_list(request: &JsonRpcRequest) -> JsonRpcResponse {
+pub(super) fn handle_prompts_list(request: &JsonRpcRequest) -> JsonRpcResponse {
     success_response(
         request,
         serde_json::json!({
@@ -3422,7 +3452,7 @@ fn handle_prompts_list(request: &JsonRpcRequest) -> JsonRpcResponse {
     )
 }
 
-fn handle_prompts_get(request: &JsonRpcRequest) -> JsonRpcResponse {
+pub(super) fn handle_prompts_get(request: &JsonRpcRequest) -> JsonRpcResponse {
     let params = &request.params;
 
     let name = match params["name"].as_str() {
@@ -3583,39 +3613,6 @@ async fn tool_mcp_exec_pod(state: &AppState, args: &serde_json::Value) -> Result
     Ok(output)
 }
 
-// ---------------------------------------------------------------------------
-// Response helpers
-// ---------------------------------------------------------------------------
-
-fn success_response(request: &JsonRpcRequest, result: serde_json::Value) -> JsonRpcResponse {
-    JsonRpcResponse {
-        jsonrpc: "2.0".to_string(),
-        id: request.id.clone(),
-        result: Some(result),
-        error: None,
-    }
-}
-
-fn error_response(request: &JsonRpcRequest, code: i32, message: &str) -> JsonRpcResponse {
-    JsonRpcResponse {
-        jsonrpc: "2.0".to_string(),
-        id: request.id.clone(),
-        result: None,
-        error: Some(JsonRpcError {
-            code,
-            message: message.to_string(),
-        }),
-    }
-}
-
-fn method_not_found(request: &JsonRpcRequest) -> JsonRpcResponse {
-    error_response(
-        request,
-        -32601,
-        &format!("Method not found: {}", request.method),
-    )
-}
-
 #[cfg(test)]
 #[path = "mcp_tests.rs"]
 mod tests;
@@ -3635,3 +3632,11 @@ mod tool_audit_tests;
 #[cfg(test)]
 #[path = "mcp_validate_plugin_tests.rs"]
 mod validate_plugin_tests;
+
+#[cfg(test)]
+#[path = "mcp_guardrail_tool_tests.rs"]
+mod guardrail_tool_tests;
+
+#[cfg(test)]
+#[path = "mcp_deployment_plugins_tests.rs"]
+mod deployment_plugins_tests;

@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
-import { COLLECTOR_URL, GATEWAY_URL, movedOutbound } from "./support/data";
+import { COLLECTOR_URL, GATEWAY_URL, GRAFANA_URL, movedOutbound } from "./support/data";
 import { choose, row } from "./support/ui";
 
 /**
@@ -208,10 +208,91 @@ test.describe("Settings: OpenTelemetry export", () => {
     expect((put.body as { observability: unknown }).observability).toEqual({
       otlp_endpoint: "https://otel-collector.platform.internal",
       otlp_metrics_endpoint: "http://prometheus.monitoring:9090/api/v1/otlp/v1/metrics",
+      grafana_url: GRAFANA_URL,
+      grafana_mcp_dashboard_uid: "",
     });
     await expect(page.getByText("Settings saved")).toBeVisible();
     // Where each signal goes now and after a restart is reloaded.
     await expect.poll(() => mockApi.requests("GET", "/settings/observability").length).toBe(2);
+  });
+});
+
+test.describe("Settings: Grafana link", () => {
+  test("a link opens the Observability section, and the Grafana fields are checked and saved", async ({
+    app,
+    page,
+    mockApi,
+  }) => {
+    await app.goto("/settings?section=observability");
+    const url = page.getByRole("textbox", { name: "Grafana URL" });
+    const uid = page.getByRole("textbox", { name: "MCP dashboard uid" });
+    await expect(url).toHaveValue(GRAFANA_URL);
+    await expect(uid).toHaveAttribute("placeholder", "deckwatch-mcp");
+    await expect(page.getByTestId("grafana-link")).toContainText(`${GRAFANA_URL}/d/deckwatch-mcp`);
+
+    await url.fill("https://admin:secret@grafana.example.com");
+    await expect(page.getByText("Must not contain a username or password.")).toBeVisible();
+    await page.getByRole("button", { name: "Save" }).first().click();
+    await expect(page.getByRole("alert").filter({ hasText: "Grafana URL: Must not contain a username" })).toBeVisible();
+    expect(mockApi.requests("PUT", "/settings")).toHaveLength(0);
+
+    await url.fill("https://grafana.platform.example.com/grafana");
+    await uid.fill("team-mcp");
+    await expect(page.getByTestId("grafana-link")).toContainText(
+      "https://grafana.platform.example.com/grafana/d/team-mcp",
+    );
+    await page.getByRole("button", { name: "Save" }).first().click();
+    const put = await mockApi.waitForRequest("PUT", "/settings");
+    expect((put.body as { observability: unknown }).observability).toEqual({
+      otlp_endpoint: COLLECTOR_URL,
+      otlp_metrics_endpoint: "",
+      grafana_url: "https://grafana.platform.example.com/grafana",
+      grafana_mcp_dashboard_uid: "team-mcp",
+    });
+    await expect(page.getByText("Settings saved")).toBeVisible();
+  });
+});
+
+test.describe("Settings: MCP Tuning guardrails", () => {
+  test("the Kubernetes tool guardrails are saved with the guidance", async ({ app, page, mockApi }) => {
+    await app.goto("/settings");
+    await section(page, "MCP Tuning");
+    const guardrails = page.getByTestId("mcp-guardrails");
+    await expect(guardrails.getByLabel("apply_manifest (raw manifests)")).toBeChecked();
+    await expect(guardrails.getByLabel("Return Secret values")).not.toBeChecked();
+
+    await guardrails.getByLabel("apply_manifest (raw manifests)").uncheck();
+    await guardrails.getByLabel("Return Secret values").check();
+    await guardrails.getByLabel(/NodePort Services/).check();
+    await page.getByRole("button", { name: "Save" }).first().click();
+
+    const put = await mockApi.waitForRequest("PUT", "/settings");
+    const tuning = (put.body as { mcp_tuning: { global?: string; guardrails: unknown } }).mcp_tuning;
+    expect(tuning.global).toBe("Prefer read-only tools. Confirm before deleting anything.");
+    expect(tuning.guardrails).toEqual({
+      workload_policy: "restrictive",
+      exceptions: ["allow_node_port", "allow_load_balancer"],
+      allowed_custom_resource_groups: ["cert-manager.io"],
+      allow_privileged_csr: false,
+      apply_manifest_enabled: false,
+      secret_decode_enabled: true,
+      secure_defaults: true,
+    });
+    await expect(page.getByText("Settings saved")).toBeVisible();
+  });
+
+  test("the permissive policy warns and hides the exceptions", async ({ app, page, mockApi }) => {
+    await app.goto("/settings");
+    await section(page, "MCP Tuning");
+    const guardrails = page.getByTestId("mcp-guardrails");
+    await guardrails.getByRole("button", { name: "Permissive" }).click();
+    await expect(guardrails.getByText("Every workload guardrail is off.", { exact: false })).toBeVisible();
+    await expect(guardrails.getByText("Exceptions", { exact: true })).toHaveCount(0);
+
+    await page.getByRole("button", { name: "Save" }).first().click();
+    const put = await mockApi.waitForRequest("PUT", "/settings");
+    const tuning = (put.body as { mcp_tuning: { guardrails: { workload_policy: string } } }).mcp_tuning;
+    expect(tuning.guardrails.workload_policy).toBe("permissive");
   });
 });
 

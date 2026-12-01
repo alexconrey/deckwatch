@@ -9,15 +9,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::entities::settings as settings_entity;
 use crate::error::AppError;
+use crate::handlers::mcp_guardrails::{GuardrailChange, McpGuardrails};
 use crate::metrics::K8sTimer;
 use crate::notifications::{NotificationClient, NotificationEvent};
 use crate::outbound::{
     display_origin, Endpoint, EndpointBinding, EndpointId, EndpointPolicy, EndpointSettings,
 };
 use crate::state::AppState;
-use crate::telemetry::endpoints::{
-    EndpointField, ObservabilitySettings, Plan, Signal, SignalStatus,
-};
+use crate::telemetry::endpoints::{ObservabilitySettings, Plan, Signal, SignalStatus};
 
 const SETTINGS_KEY: &str = "settings";
 const DB_SETTINGS_KEY: &str = "main";
@@ -66,7 +65,8 @@ pub struct DeckwatchSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracing: Option<TracingSettings>,
     /// Where deckwatch sends its own traces, log lines and metrics over
-    /// OTLP/HTTP (Settings → Observability). Read at startup, so a change
+    /// OTLP/HTTP, and the Grafana the MCP activity page links to (Settings →
+    /// Observability). The endpoints are read at startup, so a change
     /// applies at the next restart, and an `OTEL_EXPORTER_OTLP_*ENDPOINT`
     /// variable wins, per signal (`crate::telemetry::endpoints`). GET always
     /// returns the object; a PUT that omits it keeps the stored value.
@@ -161,8 +161,9 @@ fn default_marketplace_url() -> String {
 /// Per-resource-group instruction hints for MCP tools.
 ///
 /// Each field is injected into the `description` of tools in that group at
-/// `tools/list` time. `global` is additionally included in the `initialize`
-/// response `instructions` field (applies to all tool interactions).
+/// `tools/list` time. `global` is additionally included in the server
+/// instructions, the `instructions` of the `initialize` and `server/discover`
+/// results (applies to all tool interactions).
 ///
 /// Groups map to tools by name pattern:
 /// - `namespaces`  → tools containing "namespace"
@@ -175,6 +176,9 @@ fn default_marketplace_url() -> String {
 /// - `nodes`       → tools containing "node"
 /// - `storage`     → tools containing "pvc", "pv", or "storageclass"
 /// - `plugins`     → tools containing "plugin"
+///
+/// `guardrails` is different: the switches of the embedded mcp-k8s tools
+/// (workload policy, `apply_manifest`, Secret values, ...).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpTuning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,6 +203,19 @@ pub struct McpTuning {
     pub storage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<String>,
+    /// The guardrails of the embedded mcp-k8s tools
+    /// (`crate::handlers::mcp_guardrails`); `None` means the defaults. GET
+    /// always returns the object; a PUT that omits it keeps the stored
+    /// value. Validated on PUT, and every change is audit-logged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardrails: Option<McpGuardrails>,
+}
+
+impl McpTuning {
+    /// The guardrail settings in effect: the stored ones, or the defaults.
+    pub fn effective_guardrails(&self) -> McpGuardrails {
+        self.guardrails.clone().unwrap_or_default()
+    }
 }
 
 /// Encrypted credential storage. Each field holds an AES-256-GCM ciphertext
@@ -592,8 +609,9 @@ pub struct PluginConfig {
     pub sha256: Option<String>,
     /// Admin-set MCP tuning values for this plugin.
     /// Keys match McpTuningField.key values declared in the plugin's metadata.
-    /// Values are prepended to every MCP initialize response as a
-    /// [Plugin: name] block so the AI sees current naming conventions.
+    /// Values are added to the MCP server instructions (`initialize` and
+    /// `server/discover`) as a [Plugin: name] block so the AI sees current
+    /// naming conventions.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub mcp_tuning: std::collections::HashMap<String, String>,
 }
@@ -609,6 +627,10 @@ pub async fn get_settings(
     settings
         .observability
         .get_or_insert_with(ObservabilitySettings::default);
+    settings
+        .mcp_tuning
+        .guardrails
+        .get_or_insert_with(McpGuardrails::default);
     // This route is public (the SPA reads `auth` from it before login), so
     // it must never return secrets: replace them with MASKED_VALUE.
     mask_secrets(&mut settings, &public_plugin_config_keys(&state).await);
@@ -842,6 +864,45 @@ pub async fn load_settings_from_db(state: &AppState) -> DeckwatchSettings {
     default_settings(state)
 }
 
+/// The `observability` block (the OTLP endpoints in Settings →
+/// Observability) for OpenTelemetry injection into application workloads
+/// (`crate::otel_inject`). Unlike [`load_settings_from_db`], a database error
+/// or a settings row that doesn't parse is an error rather than the
+/// defaults: with the defaults, injection would see no endpoints and remove
+/// its variables from every workload.
+pub async fn load_observability_strict(state: &AppState) -> Result<ObservabilitySettings, String> {
+    match settings_entity::Entity::find_by_id(DB_SETTINGS_KEY)
+        .one(&state.db)
+        .await
+    {
+        Ok(Some(row)) => serde_json::from_str::<DeckwatchSettings>(&row.value)
+            .map(|s| s.observability.unwrap_or_default())
+            .map_err(|e| format!("the settings row is not valid JSON: {e}")),
+        Ok(None) => Ok(load_settings_from_db(state)
+            .await
+            .observability
+            .unwrap_or_default()),
+        Err(e) => Err(format!("failed to read the settings: {e}")),
+    }
+}
+
+/// The settings row from the database alone: `Ok(None)` when none has been
+/// saved. Unlike [`load_settings_from_db`] it never falls back to the legacy
+/// ConfigMap, so it never calls the Kubernetes API, and a row that can't be
+/// read or parsed is an error rather than the defaults. For settings that
+/// postdate that migration and are read on hot paths, such as the MCP
+/// guardrails on every tool call.
+pub async fn load_stored_settings(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<Option<DeckwatchSettings>, String> {
+    let row = settings_entity::Entity::find_by_id(DB_SETTINGS_KEY)
+        .one(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    row.map(|row| serde_json::from_str(&row.value).map_err(|e| e.to_string()))
+        .transpose()
+}
+
 /// One-time migration: read the settings ConfigMap and persist it into the
 /// database so subsequent reads go straight to the DB. Returns the migrated
 /// settings on success, or `None` if no ConfigMap exists.
@@ -887,6 +948,7 @@ pub async fn put_settings(
     let policy = crate::outbound::global().policy();
     let endpoint_changes = apply_endpoint_update(&mut settings, &stored, &policy)?;
     let observability_changes = apply_observability_update(&mut settings, &stored)?;
+    let guardrail_changes = apply_guardrail_update(&mut settings, &stored)?;
     // The Settings page doesn't edit (or send) the trace viewer's settings.
     if settings.tracing.is_none() {
         settings.tracing.clone_from(&stored.tracing);
@@ -953,14 +1015,30 @@ pub async fn put_settings(
             &state.db,
             "update",
             "settings",
-            change.field.setting(),
+            change.setting,
             "",
             &change.describe(),
             "",
         )
         .await
         {
-            tracing::warn!(error = %e, "failed to write audit log for OTLP endpoint change");
+            tracing::warn!(error = %e, "failed to write audit log for observability setting change");
+        }
+    }
+
+    for change in &guardrail_changes {
+        if let Err(e) = crate::audit::log_action(
+            &state.db,
+            "update",
+            "settings",
+            &change.setting(),
+            "",
+            &change.describe(),
+            "",
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "failed to write audit log for MCP guardrail change");
         }
     }
 
@@ -1008,19 +1086,44 @@ pub async fn put_settings(
     result
         .observability
         .get_or_insert_with(ObservabilitySettings::default);
+    result
+        .mcp_tuning
+        .guardrails
+        .get_or_insert_with(McpGuardrails::default);
     mask_secrets(&mut result, &public_plugin_config_keys(&state).await);
 
     Ok(Json(result))
 }
 
-/// One OTLP endpoint changed by a settings PUT.
+/// Validate and normalize `incoming.mcp_tuning.guardrails` against
+/// `stored`. A missing block keeps the stored one; the defaults are stored
+/// as no block. Returns the settings that changed.
+pub fn apply_guardrail_update(
+    incoming: &mut DeckwatchSettings,
+    stored: &DeckwatchSettings,
+) -> Result<Vec<GuardrailChange>, AppError> {
+    let before = stored.mcp_tuning.effective_guardrails();
+    let after = match incoming.mcp_tuning.guardrails.take() {
+        None => before.clone(),
+        Some(requested) => requested.validated().map_err(AppError::BadRequest)?,
+    };
+    let changes = McpGuardrails::changes(&before, &after);
+    incoming.mcp_tuning.guardrails = (after != McpGuardrails::default()).then_some(after);
+    Ok(changes)
+}
+
+/// One setting of the `observability` block changed by a settings PUT: an
+/// OTLP endpoint or the Grafana link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservabilityChange {
-    pub field: EndpointField,
+    /// The setting's name, such as `observability.otlp_endpoint`.
+    pub setting: &'static str,
     /// Stored value before ("" = not set).
     pub from: String,
     /// Stored value after ("" = not set).
     pub to: String,
+    /// deckwatch reads the setting when it starts (the OTLP endpoints).
+    pub on_restart: bool,
 }
 
 impl ObservabilityChange {
@@ -1033,17 +1136,22 @@ impl ObservabilityChange {
                 v.to_string()
             }
         };
-        format!(
-            "{} changed from {} to {}; deckwatch's own telemetry uses it after a restart",
-            self.field.setting(),
+        let changed = format!(
+            "{} changed from {} to {}",
+            self.setting,
             show(&self.from),
             show(&self.to)
-        )
+        );
+        if self.on_restart {
+            format!("{changed}; deckwatch's own telemetry uses it after a restart")
+        } else {
+            changed
+        }
     }
 }
 
 /// Validate and normalize `incoming.observability` against `stored`. A
-/// missing block keeps the stored one. Returns the endpoints that changed.
+/// missing block keeps the stored one. Returns the settings that changed.
 pub fn apply_observability_update(
     incoming: &mut DeckwatchSettings,
     stored: &DeckwatchSettings,
@@ -1053,14 +1161,19 @@ pub fn apply_observability_update(
         None => before.clone(),
         Some(requested) => requested.validated().map_err(AppError::BadRequest)?,
     };
-    let changes = [EndpointField::Otlp, EndpointField::OtlpMetrics]
+    let changes = before
+        .fields()
         .into_iter()
-        .filter(|field| before.get(*field) != after.get(*field))
-        .map(|field| ObservabilityChange {
-            field,
-            from: before.get(field).to_string(),
-            to: after.get(field).to_string(),
-        })
+        .zip(after.fields())
+        .filter(|((_, from, _), (_, to, _))| from != to)
+        .map(
+            |((setting, from, on_restart), (_, to, _))| ObservabilityChange {
+                setting,
+                from: from.to_string(),
+                to: to.to_string(),
+                on_restart,
+            },
+        )
         .collect();
     incoming.observability = (!after.is_empty()).then_some(after);
     Ok(changes)

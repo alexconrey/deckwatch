@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { gitTokensApi } from "@/api/gitTokens";
 import { ingressclassesApi } from "@/api/ingressclasses";
 import { pluginsApi } from "@/api/plugins";
@@ -13,10 +13,13 @@ import AgentFeedbackPage from "@/components/pages/AgentFeedbackPage.vue";
 import AuditLogPage from "@/components/pages/AuditLogPage.vue";
 import MarketplacePage from "@/components/pages/MarketplacePage.vue";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
+import GrafanaSection from "@/components/settings/GrafanaSection.vue";
 import OutboundEndpointsSection from "@/components/settings/OutboundEndpointsSection.vue";
 import OtlpExportSection from "@/components/settings/OtlpExportSection.vue";
+import McpGuardrailsSection from "@/components/settings/McpGuardrailsSection.vue";
 import { bindingState, emptyEndpoints, fieldFor } from "@/utils/endpoints";
 import { emptyObservability, validateObservability } from "@/utils/observability";
+import { defaultGuardrails, validateGuardrails, withGuardrailDefaults } from "@/utils/mcpGuardrails";
 import type {
   AiProviderConfig,
   AiProviderType,
@@ -33,6 +36,7 @@ import type {
   GitTokenSecretRequest,
   IngressClassSummary,
   IngressTemplate,
+  McpGuardrails,
   McpTuning,
   McpTuningField,
   NotificationEventType,
@@ -48,6 +52,7 @@ import type {
 } from "@/types/api";
 
 const router = useRouter();
+const route = useRoute();
 
 const NOTIFICATION_EVENTS: { value: NotificationEventType; title: string; hint: string }[] = [
   { value: "build_completed", title: "Build succeeded", hint: "Fires when a kaniko job promotes a new image" },
@@ -102,7 +107,14 @@ const navItems = computed(() => {
   ];
 });
 
-const section = ref<SectionId>("general");
+// `/settings?section=observability` opens a section directly (links from
+// other pages, such as the MCP activity page's Grafana hint).
+function initialSection(): SectionId {
+  const wanted = route.query.section;
+  return navItemsBase.find((item) => item.id === wanted)?.id ?? "general";
+}
+
+const section = ref<SectionId>(initialSection());
 
 const loading = ref(false);
 const saving = ref(false);
@@ -446,6 +458,7 @@ const plugins = ref<PluginConfig[]>([]);
 const loadedPlugins = ref<PluginSummary[]>([]);
 const loadedPluginsError = ref<string | null>(null);
 const mcpTuning = ref<McpTuning>({});
+const mcpGuardrails = ref<McpGuardrails>(defaultGuardrails());
 const marketplaceUrl = ref('http://market.deckwatch.io/catalog.json');
 const marketplaceOpen = ref<string | null>(null);
 
@@ -570,6 +583,7 @@ function applySettings(s: DeckwatchSettings) {
   gitRepositories.value = s.git_repositories ?? [];
   plugins.value = s.plugins ?? [];
   mcpTuning.value = s.mcp_tuning ?? {};
+  mcpGuardrails.value = withGuardrailDefaults(s.mcp_tuning?.guardrails);
   marketplaceUrl.value = s.marketplace_url ?? 'http://market.deckwatch.io/catalog.json';
   ociRegistries.value = s.oci_registries ?? [];
   gitTokenSecrets.value = s.git_token_secrets ?? [];
@@ -669,7 +683,7 @@ function buildPayload(): DeckwatchSettings {
     default_storage_class: defaultStorageClass.value || null,
     ingress_templates: ingressTemplates.value,
     plugins: plugins.value,
-    mcp_tuning: mcpTuning.value,
+    mcp_tuning: { ...mcpTuning.value, guardrails: mcpGuardrails.value },
     marketplace_url: marketplaceUrl.value,
     endpoints: endpoints.value,
     observability: observability.value,
@@ -721,7 +735,10 @@ function validateManagedLists(): string | null {
 
 async function save() {
   const validationError =
-    validateManagedLists() ?? validateTemplates() ?? validateObservability(observability.value);
+    validateManagedLists() ??
+    validateTemplates() ??
+    validateObservability(observability.value) ??
+    validateGuardrails(mcpGuardrails.value);
   if (validationError) {
     error.value = validationError;
     snackbarMessage.value = validationError;
@@ -2171,6 +2188,10 @@ onMounted(load);
 
           <v-divider class="my-6" />
 
+          <GrafanaSection v-model="observability" />
+
+          <v-divider class="my-6" />
+
           <h3 class="text-h6 mb-2">Cluster alert notifications</h3>
           <p class="text-body-2 text-secondary mb-3">
             When enabled, deckwatch pops a toast in the top-right of every
@@ -3267,6 +3288,16 @@ onMounted(load);
         <div v-else-if="section === 'mcp_tuning'">
           <div class="mb-4">
             <div class="text-h6">MCP Tuning</div>
+            <div class="text-caption text-medium-emphasis">
+              Guardrails for the Kubernetes tools agents call through deckwatch's MCP endpoint,
+              and org-specific guidance for the agents.
+            </div>
+          </div>
+
+          <McpGuardrailsSection v-model="mcpGuardrails" />
+
+          <div class="mb-4 mt-6">
+            <div class="text-subtitle-1 font-weight-medium">Guidance</div>
             <div class="text-caption text-medium-emphasis">
               Org-specific guidance injected into MCP tool descriptions. Each hint is appended
               only to tools in that resource group — the AI sees namespace guidance when working

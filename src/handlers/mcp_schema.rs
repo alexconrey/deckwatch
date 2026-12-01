@@ -28,11 +28,12 @@ use std::sync::OnceLock;
 use serde_json::{Map, Value};
 
 /// mcp-k8s tools deckwatch serves with its own handler but whose arguments
-/// mcp-k8s also reads: `update_deployment` forwards fields deckwatch's schema
-/// doesn't list, `exec_pod` takes `name` for `pod_name`, and so on.
+/// mcp-k8s also reads: `create_deployment` hands them all to mcp-k8s,
+/// `update_deployment` forwards fields deckwatch's schema doesn't list,
+/// `exec_pod` takes `name` for `pod_name`, and so on.
 pub const UNCHECKED: &[&str] = &[
+    "create_deployment",
     "update_deployment",
-    "create_pod",
     "apply_manifest",
     "exec_pod",
 ];

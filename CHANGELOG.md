@@ -19,6 +19,116 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **The MCP server instructions start with deckwatch's rules and pointers
+  to the new skills; your global MCP Tuning guidance now follows them.** It
+  used to come first. Clients may keep only the start of the instructions
+  (Claude Code keeps the first 2,048 characters by default): deckwatch's
+  rules and skill pointers take about 1,100, so keep the global guidance
+  (Settings → MCP Tuning) short, or move details into the per-group hints,
+  which go into tool descriptions. See
+  [docs/MCP.md](docs/MCP.md#steering). (#439)
+- **The MCP endpoint also speaks protocol revision 2026-07-28.** Nothing to
+  configure, and clients on 2025-11-25 (the `initialize` handshake) are served
+  exactly as before. A 2026-07-28 request carries `MCP-Protocol-Version`,
+  `Mcp-Method` and, for `tools/call` and `prompts/get`, `Mcp-Name` headers
+  that must match its body, so a proxy or ingress in front of `/mcp` must pass
+  them through (most do). See Added and
+  [docs/MCP.md](docs/MCP.md#protocol-details). (#437, #430)
+- **`/metrics` no longer shows mcp-k8s's MCP counters.** mcp-k8s v0.8.0
+  removed `mcp_k8s_tool_calls_total` and `mcp_k8s_tool_call_duration_seconds`
+  (deprecated in v0.7.0), which deckwatch's `/metrics` used to expose for the
+  tool calls mcp-k8s runs. The bundled dashboards don't read them (#427); move
+  any other queries to the OTLP histogram `mcp_server_operation_duration_seconds`,
+  which counts every call once. deckwatch's own `deckwatch_mcp_tool_calls_total`
+  and `deckwatch_mcp_requests_total` are unchanged. (#437)
+- **The MCP endpoint's Kubernetes tools now have guardrails, on by
+  default.** The embedded mcp-k8s moves from v0.5.2 to v0.7.0, and deckwatch
+  turns on its secure defaults, except that `apply_manifest` stays available.
+  Each switch is in **Settings → MCP Tuning → Kubernetes tool guardrails**
+  (`mcp_tuning.guardrails`) and applies from the next MCP request, without a
+  restart (clients pick up a changed tool list when they reconnect). What
+  agents notice:
+  - **Workload guardrails (restrictive).** The typed create and update tools
+    (`create_pod`, `create_deployment`, `update_deployment`, `create_service`,
+    the RBAC tools, ...) and the custom resource tools refuse privileged
+    containers, privilege escalation, host namespaces, `hostPath` volumes,
+    host ports, capabilities beyond the runtime's defaults, risky volume
+    types, Unconfined profiles, NodePort, LoadBalancer and ExternalName
+    Services, ingress snippet annotations, RBAC escalation (escalate, bind,
+    impersonate, wildcards, binding cluster-admin) and pod-security labels set
+    to `privileged`. The error names the rule and the deckwatch setting. Let a
+    rule through with an exception, or switch the policy to permissive (every
+    workload guardrail off, as before). Updates are checked with a server-side
+    dry run, so an update to a workload that already breaks a rule is refused
+    too.
+  - **Custom resource writes are refused** (`create_custom_resource`,
+    `update_custom_resource`) until their API group is listed under allowed
+    custom resource API groups. Cluster-scoped custom resource kinds stay
+    refused in restrictive mode (apply them with `apply_manifest`, or use the
+    permissive policy). Reads are unaffected.
+  - **Secret values are off.** `get_secret` refuses `decode: true` (it used to
+    return the values), and `get_resource_json` returns a Secret without its
+    `data` and `stringData` and without the
+    `kubectl.kubernetes.io/last-applied-configuration` annotation. Turn on
+    **Return Secret values** to allow them.
+  - **New workloads run as non-root.** The typed create tools fill in
+    `runAsNonRoot: true`, the RuntimeDefault seccomp profile, no privilege
+    escalation, all capabilities dropped and no service account token (unless
+    `service_account_name` is set) when the call doesn't set them. An image
+    that runs as root, such as `nginx` or `busybox`, then fails to start
+    (`container has runAsNonRoot and image will run as root`) unless the call
+    passes `security_context: {"run_as_non_root": false}` or **Secure defaults
+    for new workloads** is off.
+  - **`approve_csr` refuses privileged identities:** `system:masters`, any
+    other `system:` user or group, and requests it can't parse. A node's
+    request for its own serving certificate is still approved. Turn on
+    **Approve privileged certificate requests** to allow the others.
+  - **`apply_manifest` is still on, and now asks first.** It is marked
+    destructive, so MCP clients such as Claude Code ask the user before each
+    call, and its description tells agents to use it only when asked. It
+    still bypasses the workload guardrails. Its `namespace` argument is now
+    used: it fills `metadata.namespace` when the manifest has none, and a
+    manifest naming another namespace is refused. Turn it off to remove it
+    from `tools/list`.
+  - **`DECKWATCH_NAMESPACES` reaches more tools.** With an allowlist,
+    `create_namespace`, `update_namespace` and `delete_namespace` refuse
+    namespaces outside it; `watch_resource` and `list_custom_resources` on a
+    namespaced kind, and `list_csistoragecapacities`, refuse to run without
+    a namespace; `drain_node` refuses, before cordoning, when it would evict
+    pods outside the allowlist; `can_i` and `list_my_permissions` refuse other
+    namespaces. `get_custom_resource`, `update_custom_resource` and
+    `delete_custom_resource` require `namespace` for namespaced kinds.
+  - **Removed and changed tools.** `get_resource_yaml` is gone: use
+    `get_resource_json` (same arguments). `list_clusters`, `switch_cluster`
+    and `get_active_cluster` are no longer listed; they always answered
+    "Unknown tool". `port_forward_check` counts as a write on the pod, so it
+    is audited now, and it gives up after 10 seconds. The typed workload,
+    Service and Ingress tools refuse unknown arguments (they used to ignore
+    them) and accept camelCase spellings. Deckwatch no longer replaces
+    `create_pod`: mcp-k8s's takes the whole pod template, and
+    `service_account` still works (as an alias of `service_account_name`). A
+    pod created with a service account used to skip the guardrails and secure
+    defaults, and was labelled `app.kubernetes.io/managed-by: deckwatch`; it
+    is now `mcp-k8s`.
+
+  Tool errors are still JSON-RPC errors, as before. The guardrails cover the
+  mcp-k8s tools; deckwatch's own tools (`create_ingress`, `update_ingress`,
+  ingress templates, `create_application`, plugins) and its `exec_pod` aren't
+  checked against them yet. See [docs/MCP.md](docs/MCP.md#guardrails). (#403)
+- **The bundled Grafana dashboards need deckwatch's OTLP metrics export.**
+  The MCP dashboard and the overview's AI / MCP row now read
+  `mcp_server_operation_duration_seconds`, the histogram deckwatch exports
+  over OTLP, instead of Prometheus `/metrics` counters (see Changed). Send
+  deckwatch's metrics to Prometheus's OTLP receiver: run Prometheus 3 with
+  `--web.enable-otlp-receiver`, keep its default
+  `UnderscoreEscapingWithSuffixes` translation, set **Settings →
+  Observability → OTLP metrics endpoint** (or
+  `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) to
+  `http://<prometheus>:9090/api/v1/otlp/v1/metrics` and restart deckwatch.
+  Then import the dashboards from `dashboards/` again. If deckwatch's job
+  isn't `deckwatch` (you set `service.namespace` or another service name),
+  pick it in their new **Job (OTLP)** variable. See
+  [docs/MCP.md](docs/MCP.md#metrics-in-grafana). (#427, #398)
 - **Compiled plugins are cached only if `DECKWATCH_CACHE_DIR` is set.**
   extism used to cache them in wasmtime's default directory under `$HOME`
   (`$HOME/.cache/wasmtime`, or `$XDG_CACHE_HOME/wasmtime`), and when it
@@ -27,6 +137,8 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `DECKWATCH_CACHE_DIR` is set. The Helm chart sets it (see Added). If you run
   deckwatch without the chart, set `DECKWATCH_CACHE_DIR` to a writable
   directory, or plugins are compiled on every call. (#399)
+- **Plugin calls are stopped after 60 seconds.** If a plugin's calls take
+  longer, set `DECKWATCH_PLUGIN_CALL_TIMEOUT` (see Fixed). (#301, #402)
 - **`tracing.otlp_endpoint` is retired.** It was a gRPC `host:port` for the
   retired OpenTelemetry Collector plugin, and deckwatch never exported to it.
   To export deckwatch's own telemetry, enter your collector's OTLP/HTTP
@@ -36,9 +148,161 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `settings.defaults.tracing`, deckwatch logs a warning at startup and the
   Settings page asks for it. `tracing.query_url`, `ui_url` and
   `backend_kind` are unchanged. (#401, #398)
+- **OpenTelemetry injection into StatefulSets needs RBAC on them.** The
+  chart's ClusterRole now grants `get`, `list` and `patch` on
+  `apps/statefulsets`; deckwatch didn't touch StatefulSets before. If you
+  manage deckwatch's RBAC yourself, add them, or applications with
+  OpenTelemetry injection on (see Added) leave their StatefulSets out, and
+  deckwatch logs a warning every 10 minutes. (#398, #404)
+- **A public registry hostname without TLS now needs `registry.internalUrl`.**
+  Builds push to `registry.publicUrl` over HTTPS unless it's in-cluster or
+  local (a Service name, `localhost`, an IP). If yours is a hostname that
+  serves the registry over plain HTTP, such as an ingress without TLS, set
+  `registry.internalUrl`, to the registry Service
+  (`<release>-registry.<ns>.svc.cluster.local:5000`) or to the same hostname.
+  The chart's default (no `publicUrl`) and ingresses with TLS need no change.
+  (#419, #428)
+
+### Security
+
+- **Plugins can't put an IAM role on a namespace's `default` ServiceAccount.**
+  Every pod that doesn't name a ServiceAccount runs as `default`, and
+  deckwatch would set a plugin's IRSA role on it when the plugin asked for a
+  ServiceAccount named `default` (`wants_service_account` or
+  `wants_service_accounts`), or returned a raw `default` ServiceAccount in
+  `kubernetes_resources`. deckwatch now refuses both, the raw one in any
+  namespace, and reports a `plugin.policy_rejected` error event against the
+  plugin. Part of #308. (#438)
+- **MCP: `DECKWATCH_NAMESPACES` could be bypassed through mcp-k8s tools.**
+  With an allowlist set, `delete_namespace` deleted any namespace (for
+  example `kube-system`), `drain_node` evicted pods in every namespace on the
+  node, and `watch_resource` or `list_custom_resources` without a namespace
+  read every namespace. mcp-k8s v0.7.0 refuses them (see Upgrade notes).
+  (#403)
+- **MCP: Secret values leaked with decoding off.** `get_resource_json`
+  returned a Secret's base64 `data`. Secret values are now off by default and
+  redacted everywhere unless **Return Secret values** is on. (#403)
+- **MCP: `apply_manifest` didn't ask before running.** deckwatch replaced
+  mcp-k8s's definition with one that had no `destructiveHint` and no warning,
+  so clients ran raw manifests without asking the user. It now carries both.
+  (#403)
+- kube 5.1.0 → 5.2.0 (RUSTSEC-2026-0600: kube-client's OpenSSL connector also
+  trusted the system certificate store). deckwatch uses the rustls connector,
+  so it wasn't affected, but the advisory was flagged on every build. (#403)
 
 ### Added
 
+- **Agent Skills over MCP.** 2026-07-28 clients now get step-by-step
+  skills through the MCP Skills extension (`io.modelcontextprotocol/skills`):
+  `deploy-app` (an application, its Deployment, a Service or Ingress, GitOps
+  over HTTPS, namespace-scoped Secrets), `app-status` (a health check of an
+  application), `troubleshoot-app` (a failing application's workloads,
+  builds and plugins), `gitops-builds` (GitOps setup, builds and build
+  failures), and mcp-k8s's `safe-rollout`. `server/discover` declares
+  `resources` and the extension; `skills/list`, `skills/get`,
+  `resources/directory/read`, `resources/list` and `resources/read` of
+  `skill://<skill>/<path>` serve them, with `ttlMs: 60000` and `private`.
+  Claude Code shows them as `<server>:<skill>`. 2025-11-25 clients don't see
+  them and get the same rules in the server instructions. See
+  [docs/MCP.md](docs/MCP.md#skills). (#439, #430)
+- **Plugins can ship skills.** A plugin's `metadata()` can return `skills`
+  (deckwatch-plugin-sdk 0.10.2), and deckwatch serves them while the plugin
+  is enabled and loaded, and drops them when it's disabled, removed or
+  reloaded without them. Their names start with the plugin's `metadata.name`
+  and `-`. Each entry is read on its own, so a malformed one is dropped with
+  a `plugin.output_invalid` warning and the rest of the metadata still
+  loads; a skill that breaks the SDK's rules (including 1 MB for all of a
+  plugin's skills) is left out with a `plugin.output_invalid` warning, and
+  one with a built-in skill's name with `plugin.policy_rejected`. A built-in
+  skill wins a name clash; between plugins, or two configured instances of
+  one plugin, the first in the settings order wins. At most 100 skills are
+  served. See [docs/PLUGINS.md](docs/PLUGINS.md#agent-skills). (#439)
+- **MCP protocol revision 2026-07-28, next to 2025-11-25,** on the same
+  `POST /mcp`, decided per request with the mcp-k8s library's protocol
+  helpers. A request whose `params._meta` carries
+  `io.modelcontextprotocol/protocolVersion` is served statelessly:
+  - `server/discover` returns the supported versions (`2026-07-28`,
+    `2025-11-25`), deckwatch's capabilities (with an `extensions` object, empty
+    for now), the same instructions as `initialize`, and deckwatch's name and
+    version.
+  - Every result has `resultType: "complete"` and deckwatch's identity under
+    `_meta`. `server/discover` and `tools/list` carry `ttlMs: 60000` and
+    `cacheScope: "private"`, since they follow the settings; `prompts/list`
+    carries `ttlMs: 300000` and `"public"`.
+  - A tool that runs and fails, or that a guardrail refuses, is a result with
+    `isError: true`, so the agent sees why; an unknown tool or prompt is
+    `-32602`.
+  - The `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers must
+    match the body: otherwise `400` with `HeaderMismatch` (`-32020`). An
+    unsupported version is `400` with `UnsupportedProtocolVersion`
+    (`-32022`, listing the supported versions), malformed `_meta` is `400`
+    with `-32602`, and an unknown method is `404` with `-32601`.
+  - No sessions: no `Mcp-Session-Id` is issued, and one sent is ignored;
+    telemetry and audit rows name the client from the request's `_meta`.
+    Notifications get `202 Accepted` and are dropped. `initialize`, `ping`,
+    `logging/setLevel`, `resources/subscribe` and `subscriptions/listen`
+    don't exist in this revision.
+
+  2025-11-25 is unchanged: the same `initialize` result and session, tool
+  errors as JSON-RPC errors (`-32000`), and HTTP `200` for every response. See
+  [docs/MCP.md](docs/MCP.md#protocol-details). (#437, #430)
+- `get_pod_logs` takes `previous: true` to read the logs of a container's
+  previous, terminated instance, for example in `CrashLoopBackOff` (mcp-k8s
+  v0.8.0). (#437)
+- **Plugins can ask deckwatch for ServiceAccounts from `provision()`.** A
+  plugin's provision result can list `wants_service_accounts` (plugin SDK
+  0.10.2), and deckwatch creates each one, or sets the IRSA annotation on an
+  existing one, in the application's namespace, before it applies the
+  plugin's other objects. Plugins no longer need to emit raw ServiceAccount
+  objects, so ServiceAccounts stay managed by deckwatch. This works on
+  provision, refresh and the background re-poll. (#431)
+
+- **An Observability tab for each application, with OpenTelemetry
+  injection.** The application page's new tab (also
+  `GET`/`PUT /api/namespaces/{ns}/applications/{name}/observability`) shows
+  the Prometheus monitor (PodMonitor) of each of the application's
+  Deployments, with the same switch as the deployment page, and turns
+  OpenTelemetry injection on or off; it's off by default. With it on,
+  deckwatch sets the standard `OTEL_*` variables on the primary container of
+  the application's Deployments, StatefulSets and CronJobs: the OTLP
+  endpoints from **Settings → Observability** (never deckwatch's own
+  `OTEL_EXPORTER_OTLP_*` variables), `http/protobuf`, the service name (the
+  workload's, or one for the whole application), resource attributes (the
+  namespace, workload and application, plus your own), and
+  `OTEL_<SIGNAL>_EXPORTER=none` for each signal without an endpoint. The
+  reconciler applies it within 10 seconds, however the workload changed.
+  Variables a workload sets in its `env` are kept (`envFrom` isn't read, and
+  `env` wins over it), a workload with its own OTLP endpoint keeps its export
+  setup and only gets the service name and attributes, and turning injection
+  off removes exactly what deckwatch set, which the
+  `observability.deckwatch.io/otel-env` annotation records. Turning it on or
+  off, changing its settings, or changing those endpoints in settings
+  restarts the pods once; the tab asks first. The database gets a nullable
+  column, `applications.observability`, on startup. See
+  [docs/TRACING.md](docs/TRACING.md#5-exporting-from-your-workloads).
+  (#398, #404)
+- **Settings → MCP Tuning → Kubernetes tool guardrails**
+  (`mcp_tuning.guardrails`): the workload policy (`workload_policy`:
+  `restrictive` or `permissive`), the rules to let through in restrictive
+  mode (`exceptions`, for example `allow_load_balancer`), the custom resource
+  API groups agents may write (`allowed_custom_resource_groups`),
+  `allow_privileged_csr`, `apply_manifest_enabled`, `secret_decode_enabled`
+  and `secure_defaults`. `GET /api/settings` always returns the block, and a
+  `PUT` that omits it keeps the stored one. Every change is audit-logged as
+  `mcp_tuning.guardrails.<field>`. A refusal by mcp-k8s names the deckwatch
+  setting next to the mcp-k8s flag. See
+  [docs/MCP.md](docs/MCP.md#guardrails). (#403)
+- **"Open in Grafana" on the MCP activity page**, through two new settings in
+  **Settings → Observability**: `observability.grafana_url`, the base URL of
+  the Grafana with deckwatch's dashboards, and
+  `observability.grafana_mcp_dashboard_uid`, empty for `deckwatch-mcp`, the
+  bundled MCP dashboard's uid. The page links to `<grafana_url>/d/<uid>` over
+  the window it shows (`from=now-24h&to=now`), and without a Grafana URL says
+  where to set one. The URL is checked like the OTLP endpoints (`http://` or
+  `https://`, no credentials, query or fragment) and the uid like Grafana
+  checks one. Both apply as soon as they are saved, and every change is
+  audit-logged. `/settings?section=observability` opens that section. See
+  [docs/MCP.md](docs/MCP.md#mcp-activity-page). (#427)
 - **OTLP endpoints for deckwatch's own telemetry in Settings →
   Observability:** `observability.otlp_endpoint`, an OpenTelemetry
   Collector's OTLP/HTTP base URL for traces and logs, and
@@ -69,17 +333,128 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Changed
 
+- **The MCP server instructions and some tool descriptions point at the
+  skills.** The instructions (in `initialize` and `server/discover`) keep
+  deckwatch's rules for every client: check metrics before raising limits,
+  HTTPS for GitOps, namespace-scoped Secrets, no hand-made IRSA annotations
+  when the AWS RDS plugin is on. They add which skill to load for which task
+  (`deploy-app` before deploying or exposing an application, ...), and
+  carry mcp-k8s's guidance for its tools in a shorter form, so the whole
+  default text is about 1,500 characters. `create_application`,
+  `create_ingress`, `get_application`, `set_gitops`, `trigger_build` and
+  `update_deployment` end with a one-line pointer to their skill. (#439)
+- **Failing to create a plugin's ServiceAccount is now reported**, as a
+  `plugin.k8s_apply_failed` error event on the plugin's status (and in the
+  provision or refresh response), instead of only a log line. On Deployment
+  create and update, deckwatch now creates the ServiceAccounts plugins ask for
+  before it applies their other objects. (#431)
+- **The bundled dashboards read MCP tool calls from the OTLP histogram.**
+  `deckwatch-mcp.json` and the AI / MCP row of `deckwatch-overview.json` use
+  `mcp_server_operation_duration_seconds_{count,bucket}` with the
+  `gen_ai_tool_name`, `mcp_method_name`, `error_type`, `mcp_k8s_action` and
+  `mcp_k8s_decision` labels. They no longer read mcp-k8s's Prometheus metrics
+  (`mcp_k8s_tool_calls_total`, `mcp_k8s_tool_call_duration_seconds`,
+  `mcp_requests_total`), which mcp-k8s 0.7 deprecated and 0.8 removes, or
+  deckwatch's own `/metrics` MCP counters.
+  - One series covers deckwatch's own tools and the mcp-k8s tools, so the
+    panels that split calls into deckwatch and k8s now split them by action:
+    reads, and writes, deletes and execs.
+  - A **Job (OTLP)** variable, `deckwatch` by default, filters every MCP
+    panel, so a standalone mcp-k8s writing to the same Prometheus stays out.
+  - The denied panels count `mcp_k8s_decision="denied"`. They always showed
+    0.
+  - Rates use `$__rate_interval` with a one-minute minimum step (deckwatch
+    exports every 60 s by default), latency is `histogram_quantile` over the
+    buckets, and the tables and the pie chart count calls in the dashboard's
+    time range.
+
+  The dashboards' uids are unchanged, and the Helm chart doesn't change.
+  (#427, #398)
 - **The OpenTelemetry Collector plugin is retired.** deckwatch-plugin-otel's
   repository is going away, so remove the plugin under **Settings → Plugins**
   if you installed it. [docs/TRACING.md](docs/TRACING.md) no longer describes
-  it. Per-application `OTEL_*` injection is planned to replace it (#398);
-  until then, set the `OTEL_*` variables on your workloads yourself.
+  it. Per-application `OTEL_*` injection replaces it (see Added).
   deckwatch's own OTLP export (Helm `telemetry.otlp`) works as before, and its
   endpoints can now also be set in **Settings → Observability** (see Added).
   (#396)
+- MCP `tools/list` is built from the guardrail settings, so it offers only
+  the tools deckwatch serves under them, each once. The `initialize`
+  instructions now include mcp-k8s's guidance: prefer the typed tools, report
+  a guardrail rejection instead of working around it, and use
+  `apply_manifest` only on the user's explicit request. (#403)
+- mcp-k8s's `audit` events (target `mcp_k8s::audit`) are never logged or
+  exported: deckwatch writes its own audit row for each of those calls. The
+  `tool call finished` log line still records every call with its decision.
+  A refusal inside mcp-k8s (workload policy, privileged CSR, the namespace
+  allowlist cases above) is an `error` row in deckwatch's audit log for now;
+  the log line and span say `denied` with the rule. See
+  [docs/MCP.md](docs/MCP.md#audit-log). (#403)
+
+### Removed
+
+- **The MCP activity page's charts and `GET /api/prometheus/mcp_activity`.**
+  The page no longer shows tool calls per minute, failed or denied calls,
+  p95 duration, `apply_manifest` calls, its figures row or calls by tool,
+  and the endpoint that queried Prometheus for them is gone. Those figures
+  are on the Grafana dashboards (see Changed), which the page links to (see
+  Added). The page keeps its audit trail of changes and denials, which comes
+  from deckwatch's database and needs no Prometheus. `GET
+  /api/prometheus/query_range`, behind the per-workload resource charts, is
+  unchanged. (#427, #398)
 
 ### Fixed
 
+- **MCP `create_deployment`, `update_deployment` and `create_application`
+  now run plugins, as the web UI and REST API do.** No MCP write ran them, so
+  a Deployment an agent created or updated got no plugin env vars, sidecars,
+  init containers, ServiceAccount or Kubernetes objects until it was next
+  saved in the UI. Now the plugins run on the Deployment before it is written,
+  and their changes go out in the same write, so it rolls out once. mcp-k8s
+  still builds the Deployment (for an update, its patch) and checks it
+  against the guardrails first: a call they refuse runs no plugin, and what
+  the plugins add is checked too. The tools' results end with the plugin
+  events, inside the untrusted-content fence, and plugin status, Kubernetes
+  Events, objects and ServiceAccounts are handled as for the REST API. When a
+  plugin binds the pods of a Deployment created over MCP to a ServiceAccount,
+  its token is mounted, as through the REST API, unless the call set
+  `automount_service_account_token`. With no plugin loaded, the tools behave
+  as before. An application's starter Deployment, from the UI as well as over
+  MCP, now runs plugins too, and `POST /api/namespaces/{ns}/applications`
+  returns their `plugin_events`.
+  The YAML editor, kubectl, GitOps, `apply_manifest` and the actions that
+  change one thing (scale, restart, rollback, labels, ...) still don't run
+  plugins. See
+  [docs/PLUGINS.md](docs/PLUGINS.md#which-writes-run-plugins). (Part of
+  #283, #436)
+- **Builds no longer fail now and then with `NAME_UNKNOWN: unknown route`
+  when the registry is behind an ingress with TLS.** deckwatch passed Kaniko
+  `--insecure-registry`, and crane `--insecure`, for the public registry URL
+  as well as for an in-cluster one. Kaniko then also tried `http://`
+  whenever `https://` took more than 300 ms to answer. When `http://`
+  answered first, the ingress's redirect to HTTPS turned the layer upload
+  `POST` into a `GET`, which the registry doesn't serve. Builds now use plain
+  HTTP only for `registry.internalUrl` and for a public URL that is
+  in-cluster or local, and reach any other public URL over HTTPS, as does
+  the check that a pushed image can be pulled. With both URLs set, as in the
+  k3d setup, pushes to the internal URL now get `--insecure-registry`, which
+  they didn't before. See
+  [docs/REGISTRY.md](docs/REGISTRY.md#plain-http-or-https). (#419, #428)
+- **The overview dashboard counts managed deployments, ingresses and GitOps
+  watchers once, however many replicas run.** Every replica exports these
+  gauges with the same value, and the panels added them up. They now take one
+  copy (`max`) before adding up namespaces, and the infrastructure
+  dashboard's loaded-plugins stat does the same. Active SSE connections,
+  which are each replica's own, are now added up across replicas. (#427,
+  #397)
+- **Each replica's OpenTelemetry export has its own `service.instance.id`.**
+  deckwatch set none, so replicas exporting metrics to the same Prometheus
+  OTLP receiver produced the same series (the receiver makes the attribute
+  the `instance` label), and overwrote each other's values. deckwatch now
+  sets it on traces, logs and metrics to the pod name (`POD_NAME`, which the
+  chart sets from the downward API), else `HOSTNAME`, else a random UUID
+  chosen at startup. A `service.instance.id` set in
+  `OTEL_RESOURCE_ATTRIBUTES` (Helm `telemetry.otlp.resourceAttributes`) still
+  wins. (#433)
 - **Plugin calls no longer stall the server, so the pod stops restarting.**
   Plugins ran on the async runtime's worker threads, and a container CPU
   limit under 2 cores leaves the runtime a single worker. While a plugin ran
@@ -87,10 +462,21 @@ Changes merged since the last release are listed under `[Unreleased]`.
   every 10 seconds), nothing else did: `/api/healthz` and `/api/readyz` timed
   out and the kubelet restarted the pod. Plugin calls now run on a separate
   thread pool, at most 4 at a time, and the runtime starts at least 2 worker
-  threads (`TOKIO_WORKER_THREADS` still sets the number). Plugin calls still
-  have no time limit (#301), but deckwatch now stops waiting for one after 2
-  minutes and reports `plugin.timeout`; the call may still finish in the
-  background. (#385, #395)
+  threads (`TOKIO_WORKER_THREADS` still sets the number). deckwatch stops
+  waiting for a call 5 seconds after its time limit (see the next entry) and
+  reports `plugin.timeout`; the call may still finish in the background.
+  (#385, #395)
+- **Plugin calls have a time limit, so `plugin.timeout` happens.** A plugin
+  call could run as long as the plugin liked: one that hung, or whose HTTP
+  request never got an answer, held up the deployment save, provision or
+  reconcile pass that called it, and the documented `plugin.timeout` event
+  never occurred. Now every call may run for `DECKWATCH_PLUGIN_CALL_TIMEOUT`
+  seconds, 60 by default (calls normally take well under a second). extism
+  stops a call that runs longer, and the call fails with `plugin.timeout`.
+  The plugin's HTTP requests count toward the limit. Set it with Helm's
+  `extraEnv` to a whole number of seconds from 1 to 3600; deckwatch doesn't
+  start with `0`, an empty value or anything else outside that range. See
+  [docs/PLUGINS.md](docs/PLUGINS.md#time-limit). (#301, #402)
 - Saving the Settings page no longer drops the trace viewer's settings
   (`tracing.query_url`, `ui_url` and `backend_kind`) from the settings
   database, where the MCP activity page reads its trace links from. A
@@ -108,6 +494,52 @@ Changes merged since the last release are listed under `[Unreleased]`.
   5 minutes. See [README.md](README.md#helm-chart-probes). (#391)
 - The API docs (`/api/docs`) and `/api/openapi.yaml` report the running
   deckwatch version. The spec said 0.2.1 since that release. (#384)
+- MCP `tools/list` listed every mcp-k8s resource tool twice, and listed
+  `list_clusters`, `switch_cluster` and `get_active_cluster`, which only the
+  standalone mcp-k8s server serves. (#403)
+
+### Dependencies
+
+- mcp-k8s v0.7.0 → v0.8.0: protocol revision 2026-07-28 and its helpers, and
+  `get_pod_logs` `previous` (see Added); its Prometheus metrics are gone (see
+  Upgrade notes). deckwatch now uses the library's JSON-RPC types, whose
+  errors carry `data`. kube and k8s-openapi are unchanged. (#437)
+- mcp-k8s v0.5.2 → v0.7.0, and kube 5.1.0 → 5.2.0. mcp-k8s 0.7 deprecates
+  the Prometheus metrics `mcp_k8s_tool_calls_total` and
+  `mcp_k8s_tool_call_duration_seconds`, which deckwatch's `/metrics` still
+  exposes; mcp-k8s 0.8 removes them. Dashboards should move to the
+  OpenTelemetry metric `mcp.server.operation.duration`, as the bundled ones
+  have (see Changed). (#403, #427)
+
+### Internal and CI
+
+- deckwatch's built-in skills live in the top-level `skills/` directory and
+  are embedded at build time (the Dockerfile copies it). Tests check that
+  every file there is embedded, that the skills pass mcp-k8s's skill lint
+  against every tool deckwatch lists (each tool a skill names exists), and
+  that the SDK's pinned `metadata_with_skills_json` reads and serves as the
+  SDK writes it. (#439)
+- `tests/deprecated_mcp_metrics.rs` fails if mcp-k8s's deprecated metric names
+  appear in `src/`, `frontend/src/` or `dashboards/`. The dashboard tests
+  check that the MCP queries filter on the job variable and never mix in
+  deckwatch's `/metrics` MCP series, that ranges are `$__rate_interval` (or
+  `$__range` in instant queries), that denied panels filter on
+  `mcp_k8s_decision="denied"`, and that cluster-wide gauges are taken with
+  `max`. An MCP test checks, through the real `/mcp` handler, that every tool
+  call is one `tools/call` observation of the duration histogram with its
+  tool, action, error type and decision. (#427)
+- deckwatch uses deckwatch-plugin-sdk's types for what it exchanges with
+  plugins (`PluginContext`, `PluginResult`, `PluginMetadata`, the provision
+  and deprovision requests and results, events, sidecars), instead of its own
+  copies, which had drifted from the SDK's in both directions. The SDK is a
+  new dependency, pinned to v0.10.1 by git tag (its only dependencies are
+  serde and serde_json). The wire format doesn't change:
+  `src/plugins_contract_tests.rs` checks that plugin output deckwatch accepted
+  still parses to the same values, output it refused is refused with the same
+  message, and what deckwatch sends plugins, stores and serves is byte for
+  byte the same. Only a few `plugin.output_invalid` messages read
+  differently: they name the SDK's `EnvVarSource`, `SecretKeyRef` and
+  `ConfigMapKeyRef`, without deckwatch's `Spec` suffix. (#434, #288)
 
 ## [0.7.0] - 2026-11-25
 

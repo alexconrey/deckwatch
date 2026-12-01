@@ -1,80 +1,27 @@
 <script setup lang="ts">
-// MCP activity: what MCP clients changed or were refused (SEC-22 audit rows),
-// and how the tools are used (deckwatch's MCP metrics from Prometheus).
+// MCP activity: what MCP clients changed or were refused (SEC-22 audit rows,
+// from deckwatch's database), and a link to the MCP dashboard in Grafana for
+// tool call rates, errors and latency.
 import { computed, reactive, ref, watch } from "vue";
 import { auditApi } from "@/api/audit";
-import { prometheusQueryApi } from "@/api/prometheusQuery";
 import { settingsApi } from "@/api/settings";
 import { traceUrlFor } from "@/api/tracing";
 import { usePolling } from "@/composables/usePolling";
-import TimeSeriesCard from "@/components/common/TimeSeriesCard.vue";
-import type {
-  AuditEntry,
-  McpActivityResponse,
-  McpActivityWindow,
-  TracingSettings,
-} from "@/types/api";
+import type { AuditEntry, McpActivityWindow, ObservabilitySettings, TracingSettings } from "@/types/api";
 import { formatTimestamp } from "@/utils/format";
 import {
   ACTIONS,
   OUTCOME_VALUES,
   WINDOWS,
-  activityTotals,
   auditTarget,
   clientLabel,
-  errorRateSeries,
-  formatCount,
-  formatPercent,
-  formatRate,
-  formatSeconds,
-  formatTick,
   outcomeMeta,
   parseMcpDetail,
-  sumSeries,
   windowStart,
 } from "@/utils/mcpActivity";
+import { mcpDashboardUrl } from "@/utils/observability";
 
 const timeWindow = ref<McpActivityWindow>("24h");
-
-// --- Metrics (Prometheus) ---------------------------------------------------
-
-const activity = ref<McpActivityResponse | null>(null);
-const metricsLoading = ref(false);
-const metricsError = ref<string | null>(null);
-
-async function loadMetrics() {
-  metricsLoading.value = true;
-  try {
-    activity.value = await prometheusQueryApi.mcpActivity(timeWindow.value);
-    metricsError.value = null;
-  } catch (e) {
-    metricsError.value = e instanceof Error ? e.message : "Failed to load MCP metrics";
-  } finally {
-    metricsLoading.value = false;
-  }
-}
-
-const metricsUnavailable = computed(() => activity.value?.unavailable_reason ?? null);
-const hasMetrics = computed(() => activity.value !== null && !metricsUnavailable.value);
-const totals = computed(() => activityTotals(activity.value?.tools ?? []));
-const callsPerMinute = computed(() => sumSeries(activity.value?.calls_per_minute ?? []));
-const errorRate = computed(() => errorRateSeries(activity.value?.calls_per_minute ?? []));
-const applyManifest = computed(() => sumSeries(activity.value?.apply_manifest_per_minute ?? []));
-const p95 = computed(() => activity.value?.p95_seconds ?? []);
-const latestP95 = computed(() => p95.value.at(-1)?.v ?? null);
-const multiDay = computed(() => timeWindow.value === "7d");
-
-const perMinute = (v: number) => `${formatRate(v)} /min`;
-const percent = (v: number) => formatPercent(v);
-const percentTick = (v: number) => `${formatTick(v)}%`;
-
-const toolHeaders = [
-  { title: "Tool", key: "tool", sortable: true },
-  { title: "Calls", key: "calls", sortable: true, align: "end" as const },
-  { title: "Errors", key: "errors", sortable: true, align: "end" as const },
-  { title: "Denied", key: "denied", sortable: true, align: "end" as const },
-  { title: "p95", key: "p95_seconds", sortable: true, align: "end" as const },
-];
 
 // --- Audit rows (changes and denials) ----------------------------------------
 
@@ -134,6 +81,8 @@ interface Row {
 }
 
 const tracing = ref<TracingSettings | null>(null);
+const observability = ref<ObservabilitySettings | null>(null);
+const settingsLoaded = ref(false);
 
 const tableRows = computed<Row[]>(() =>
   rows.value.map((entry) => {
@@ -155,23 +104,34 @@ const tableRows = computed<Row[]>(() =>
   }),
 );
 
-async function loadTracing() {
+// The trace viewer for the rows' trace links, and Grafana for the MCP
+// dashboard link.
+async function loadSettings() {
   try {
-    tracing.value = (await settingsApi.get()).tracing ?? null;
+    const settings = await settingsApi.get();
+    tracing.value = settings.tracing ?? null;
+    observability.value = settings.observability ?? null;
   } catch {
     tracing.value = null;
+    observability.value = null;
+  } finally {
+    settingsLoaded.value = true;
   }
 }
 
+// The MCP dashboard in Grafana, over the same window as the rows.
+const grafanaUrl = computed(() => mcpDashboardUrl(observability.value, timeWindow.value));
+const settingsLink = { name: "Settings", query: { section: "observability" } };
+
 // --- Refresh -----------------------------------------------------------------
 
-let tracingLoaded = false;
+let settingsRequested = false;
 async function refresh() {
-  if (!tracingLoaded) {
-    tracingLoaded = true;
-    void loadTracing();
+  if (!settingsRequested) {
+    settingsRequested = true;
+    void loadSettings();
   }
-  await Promise.all([loadMetrics(), loadRows()]);
+  await loadRows();
 }
 
 const { refresh: refreshNow } = usePolling(refresh, 30000);
@@ -188,6 +148,19 @@ watch(filters, () => void loadRows());
     <div class="d-flex align-center flex-wrap ga-3 mb-1">
       <h2 class="text-h5">MCP activity</h2>
       <v-spacer />
+      <v-btn
+        v-if="grafanaUrl"
+        :href="grafanaUrl"
+        target="_blank"
+        rel="noopener noreferrer"
+        variant="tonal"
+        size="small"
+        prepend-icon="mdi-chart-line"
+        append-icon="mdi-open-in-new"
+        data-testid="open-in-grafana"
+      >
+        Open in Grafana
+      </v-btn>
       <v-btn-toggle
         v-model="timeWindow"
         mandatory
@@ -203,111 +176,21 @@ watch(filters, () => void loadRows());
       </v-btn-toggle>
     </div>
     <p class="text-body-2 text-medium-emphasis mb-4">
-      Tool calls from MCP clients: every change and every refused call from the audit log, and how
-      the tools are used, from Prometheus.
+      Every change MCP clients made and every call a guardrail refused, from the audit log. Tool
+      call rates, errors and latency are on deckwatch's MCP dashboard in Grafana.
     </p>
 
-    <!-- Metrics -->
-    <v-alert v-if="metricsError" type="error" variant="tonal" class="mb-4">{{ metricsError }}</v-alert>
     <v-alert
-      v-else-if="metricsUnavailable"
+      v-if="settingsLoaded && !grafanaUrl"
       type="info"
       variant="tonal"
+      density="compact"
       class="mb-4"
-      data-testid="metrics-unavailable"
+      data-testid="grafana-hint"
     >
-      Tool call metrics need Prometheus: {{ metricsUnavailable }}. The audit log below works without
-      it.
+      To open the MCP dashboard from here, set the Grafana URL in
+      <router-link :to="settingsLink">Settings → Observability</router-link>.
     </v-alert>
-
-    <template v-if="hasMetrics">
-      <v-row dense class="mb-2" data-testid="kpi-row">
-        <v-col cols="6" md="3">
-          <v-card variant="outlined" class="pa-3">
-            <div class="text-caption text-medium-emphasis">Tool calls</div>
-            <div class="text-h5" data-testid="kpi-calls">{{ formatCount(totals.calls) }}</div>
-          </v-card>
-        </v-col>
-        <v-col cols="6" md="3">
-          <v-card variant="outlined" class="pa-3">
-            <div class="text-caption text-medium-emphasis">Failed or denied</div>
-            <div class="text-h5" data-testid="kpi-error-rate">{{ formatPercent(totals.errorRate) }}</div>
-          </v-card>
-        </v-col>
-        <v-col cols="6" md="3">
-          <v-card variant="outlined" class="pa-3">
-            <div class="text-caption text-medium-emphasis">Denied</div>
-            <div class="text-h5" data-testid="kpi-denied">{{ formatCount(totals.denied) }}</div>
-          </v-card>
-        </v-col>
-        <v-col cols="6" md="3">
-          <v-card variant="outlined" class="pa-3">
-            <div class="text-caption text-medium-emphasis">p95 duration, latest</div>
-            <div class="text-h5" data-testid="kpi-p95">{{ formatSeconds(latestP95) }}</div>
-          </v-card>
-        </v-col>
-      </v-row>
-
-      <v-row dense class="mb-2">
-        <v-col cols="12" md="6">
-          <TimeSeriesCard
-            title="Tool calls per minute"
-            :points="callsPerMinute"
-            :format="perMinute"
-            :axis-format="formatTick"
-            :show-day="multiDay"
-            :loading="metricsLoading"
-          />
-        </v-col>
-        <v-col cols="12" md="6">
-          <TimeSeriesCard
-            title="Failed or denied calls"
-            :points="errorRate"
-            :format="percent"
-            :axis-format="percentTick"
-            :show-day="multiDay"
-            :loading="metricsLoading"
-          />
-        </v-col>
-        <v-col cols="12" md="6">
-          <TimeSeriesCard
-            title="p95 tool call duration"
-            :points="p95"
-            :format="formatSeconds"
-            :show-day="multiDay"
-            :loading="metricsLoading"
-          />
-        </v-col>
-        <v-col cols="12" md="6">
-          <TimeSeriesCard
-            title="apply_manifest calls per minute"
-            :points="applyManifest"
-            :format="perMinute"
-            :axis-format="formatTick"
-            :show-day="multiDay"
-            :loading="metricsLoading"
-          />
-        </v-col>
-      </v-row>
-
-      <v-card variant="outlined" class="mb-4">
-        <v-card-title class="text-subtitle-1">Calls by tool</v-card-title>
-        <v-data-table
-          :headers="toolHeaders"
-          :items="activity?.tools ?? []"
-          density="compact"
-          items-per-page="10"
-          :sort-by="[{ key: 'calls', order: 'desc' }]"
-          data-testid="tool-table"
-        >
-          <template #item.calls="{ value }"><span class="tabular">{{ formatCount(value) }}</span></template>
-          <template #item.errors="{ value }"><span class="tabular">{{ formatCount(value) }}</span></template>
-          <template #item.denied="{ value }"><span class="tabular">{{ formatCount(value) }}</span></template>
-          <template #item.p95_seconds="{ value }"><span class="tabular">{{ formatSeconds(value) }}</span></template>
-          <template #no-data>No tool calls in this window.</template>
-        </v-data-table>
-      </v-card>
-    </template>
 
     <!-- Audit rows -->
     <v-card variant="outlined">
@@ -450,8 +333,3 @@ watch(filters, () => void loadRows());
   </div>
 </template>
 
-<style scoped>
-.tabular {
-  font-variant-numeric: tabular-nums;
-}
-</style>

@@ -180,6 +180,85 @@ fn resource_names_deckwatch_and_its_version() {
         resource.get(&Key::new("service.version")),
         Some(env!("CARGO_PKG_VERSION").into())
     );
+    // And an instance id: POD_NAME or HOSTNAME if the environment running
+    // the tests sets one, else this process's UUID.
+    let id = resource.get(&Key::new("service.instance.id"));
+    assert!(id.as_ref().is_some_and(|id| !id.as_str().is_empty()));
+    assert_eq!(
+        id,
+        default_instance_id(&no_attributes(), |name| std::env::var(name).ok()).map(Into::into)
+    );
+    // The same in every resource the process builds.
+    assert_eq!(super::resource().get(&Key::new("service.instance.id")), id);
+}
+
+/// What `OTEL_RESOURCE_ATTRIBUTES` sets: `attributes` only.
+fn attributes(attributes: &[(&'static str, &'static str)]) -> Resource {
+    Resource::builder_empty()
+        .with_attributes(attributes.iter().map(|(k, v)| KeyValue::new(*k, *v)))
+        .build()
+}
+
+fn no_attributes() -> Resource {
+    attributes(&[])
+}
+
+const POD_AND_HOST: [(&str, &str); 2] =
+    [("POD_NAME", "deckwatch-7c9d-x2v4p"), ("HOSTNAME", "host")];
+
+#[test]
+fn an_explicit_instance_id_wins() {
+    let explicit = attributes(&[("service.instance.id", "replica-a")]);
+    assert_eq!(default_instance_id(&explicit, env(&POD_AND_HOST)), None);
+    assert_eq!(default_instance_id(&explicit, env(&[])), None);
+    // A blank one can't tell replicas apart, so it counts as unset.
+    let blank = attributes(&[("service.instance.id", " ")]);
+    assert_eq!(
+        default_instance_id(&blank, env(&POD_AND_HOST)).as_deref(),
+        Some("deckwatch-7c9d-x2v4p")
+    );
+    // Other attributes don't count.
+    let others = attributes(&[
+        ("k8s.pod.name", "deckwatch-7c9d-x2v4p"),
+        ("service.name", "x"),
+    ]);
+    assert_eq!(
+        default_instance_id(&others, env(&[("HOSTNAME", "host")])).as_deref(),
+        Some("host")
+    );
+}
+
+#[test]
+fn the_instance_id_is_the_pod_name_then_the_hostname() {
+    assert_eq!(
+        default_instance_id(&no_attributes(), env(&POD_AND_HOST)).as_deref(),
+        Some("deckwatch-7c9d-x2v4p")
+    );
+    assert_eq!(
+        default_instance_id(&no_attributes(), env(&[("HOSTNAME", "host")])).as_deref(),
+        Some("host")
+    );
+    // A blank POD_NAME counts as unset.
+    assert_eq!(
+        default_instance_id(
+            &no_attributes(),
+            env(&[("POD_NAME", " "), ("HOSTNAME", "host")])
+        )
+        .as_deref(),
+        Some("host")
+    );
+}
+
+#[test]
+fn without_a_pod_name_or_hostname_the_instance_id_is_a_uuid_for_the_process() {
+    let id = default_instance_id(&no_attributes(), env(&[])).unwrap();
+    let uuid = uuid::Uuid::parse_str(&id).unwrap();
+    assert_eq!(uuid.get_version(), Some(uuid::Version::Random), "{id}");
+    // Chosen once: every call, so every signal, has the same one.
+    assert_eq!(
+        default_instance_id(&no_attributes(), env(&[("POD_NAME", ""), ("HOSTNAME", "")])),
+        Some(id)
+    );
 }
 
 #[test]
@@ -1078,6 +1157,7 @@ async fn the_second_phase_exports_to_the_endpoints_in_settings() {
     let settings = ObservabilitySettings {
         otlp_endpoint: format!("http://{addr}/otlp/"),
         otlp_metrics_endpoint: String::new(),
+        ..Default::default()
     };
     telemetry.apply_settings_with(env(&[]), &settings);
     assert_eq!(
@@ -1146,6 +1226,7 @@ async fn the_environment_keeps_its_signals_in_the_second_phase() {
     let settings = ObservabilitySettings {
         otlp_endpoint: format!("http://{addr}/collector"),
         otlp_metrics_endpoint: format!("http://{addr}/api/v1/otlp/v1/metrics"),
+        ..Default::default()
     };
     telemetry.apply_settings_with(env(&vars), &settings);
     assert_eq!(telemetry.signals(), ALL);
@@ -1175,6 +1256,7 @@ fn signals_the_environment_turns_off_are_reported_as_running_nowhere() {
     let settings = ObservabilitySettings {
         otlp_endpoint: "http://otel-collector.observability:4318".to_string(),
         otlp_metrics_endpoint: String::new(),
+        ..Default::default()
     };
     // Nothing to attach, so no runtime is needed.
     telemetry.apply_settings_with(env(&[("OTEL_SDK_DISABLED", "true")]), &settings);

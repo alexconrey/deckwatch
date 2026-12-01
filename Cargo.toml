@@ -28,7 +28,7 @@ k8s-openapi = { version = "0.29", features = ["v1_33"] }
 # default-features = false: deckwatch only uses the mcp_k8s library, not the
 # standalone server binary (and its utoipa-swagger-ui / zip build dependencies).
 # kube and k8s-openapi must match mcp-k8s's: deckwatch passes its kube::Client in.
-mcp-k8s = { git = "https://github.com/alexconrey/mcp-k8s.git", tag = "v0.5.2", default-features = false }
+mcp-k8s = { git = "https://github.com/alexconrey/mcp-k8s.git", tag = "v0.8.0", default-features = false }
 rustls = { version = "0.23", features = ["ring"] }
 
 serde = { version = "1", features = ["derive"] }
@@ -96,6 +96,12 @@ rand = "0.10"
 
 # WASM plugin host — executes external plugins fetched from Git repos.
 extism = "1.41"
+# The plugin wire types (PluginContext, PluginResult, PluginMetadata, ...),
+# from the crate plugins are built with; src/plugins.rs re-exports them.
+# Types only: its dependencies are serde and serde_json, and its one
+# wasm-only item (`now()`) isn't compiled for the host. When bumping the tag,
+# src/plugins_contract_tests.rs shows what changed on the wire.
+deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.10.2" }
 
 [dev-dependencies]
 tempfile = "3"

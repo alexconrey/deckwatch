@@ -51,6 +51,7 @@ fn a_row_has_the_target_keys_allowlisted_values_and_client() {
         "image": "nginx:1.27",
         "env": { "TOKEN": "s3cr3t" },
         "command": ["sh", "-c", "echo s3cr3t"],
+        "debug_canary": "s3cr3t",
     });
     let row = record("create_deployment", &args, &ctx_with_client())
         .row(Outcome::Ok, Duration::from_millis(12));
@@ -67,9 +68,9 @@ fn a_row_has_the_target_keys_allowlisted_values_and_client() {
         json!({
             "tool": "create_deployment",
             "outcome": "ok",
-            // mcp-k8s's create_deployment declares no `command`: an
+            // mcp-k8s's create_deployment declares no `debug_canary`: an
             // undeclared key is only counted, as `?`.
-            "argument_keys": ["env", "image", "name", "namespace", "?"],
+            "argument_keys": ["command", "env", "image", "name", "namespace", "?"],
             "arguments": { "namespace": "prod", "name": "web", "image": "nginx:1.27" },
             "client": { "name": "claude-code", "version": "2.1.0", "self_reported": true },
             "session_id": "0123456789abcdef0123456789abcdef",
@@ -77,6 +78,33 @@ fn a_row_has_the_target_keys_allowlisted_values_and_client() {
             "duration_ms": 12,
         })
     );
+}
+
+/// A 2026-07-28 request names its client in its own `_meta`, and has no
+/// session.
+#[test]
+fn a_2026_07_28_row_names_the_client_from_the_request_meta() {
+    let meta = mcp_k8s::mcp::revision::RequestMeta::parse(&json!({"_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "modern-client", "version": "9.1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }}))
+    .unwrap();
+    let mut ctx = ctx_with_client();
+    ctx.describe_modern(&meta);
+    let row = record(
+        "delete_pod",
+        &json!({ "namespace": "prod", "name": "web-1" }),
+        &ctx,
+    )
+    .row(Outcome::Ok, Duration::ZERO);
+    assert_eq!(row.client_name, "modern-client");
+    let d = detail(&row);
+    assert_eq!(
+        d["client"],
+        json!({ "name": "modern-client", "version": "9.1", "self_reported": true })
+    );
+    assert!(d.get("session_id").is_none(), "{d}");
 }
 
 #[test]

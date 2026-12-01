@@ -303,6 +303,99 @@ async fn an_unknown_tool_is_reported_without_its_name() {
     assert!(!haystack.contains("canary47"), "{haystack}");
 }
 
+/// The bundled Grafana dashboards (`dashboards/`) read tool calls from the
+/// duration metric alone, through Prometheus's OTLP receiver
+/// (`mcp_server_operation_duration_seconds`). That works because every tool
+/// call, served by deckwatch or run by mcp-k8s, is a `tools/call`
+/// observation that names its tool and action, with its outcome in
+/// `error.type` and `mcp_k8s.decision`.
+#[tokio::test]
+async fn the_duration_metric_names_every_tool_call_and_its_outcome() {
+    let mut state = echo_state().await;
+    state.allowed_namespaces = vec!["prod".to_string()];
+    let manifest =
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: prod\n";
+    // (tool, arguments, mcp_k8s.action, error.type, mcp_k8s.decision)
+    let cases = [
+        // deckwatch serves these
+        ("list_templates", json!({}), "read", None, "allowed"),
+        (
+            "exec_pod",
+            json!({"namespace": "prod", "pod_name": "web-1", "command": "ls"}),
+            "exec",
+            Some("tool_error"),
+            "allowed",
+        ),
+        // mcp-k8s runs this one (the echo API fails it)
+        (
+            "list_pods",
+            json!({"namespace": "prod"}),
+            "read",
+            Some("tool_error"),
+            "allowed",
+        ),
+        // deckwatch hands these to mcp-k8s
+        (
+            "apply_manifest",
+            json!({ "manifest": manifest }),
+            "write",
+            Some("tool_error"),
+            "allowed",
+        ),
+        (
+            "create_deployment",
+            json!({"namespace": "prod", "name": "web", "image": "nginx"}),
+            "write",
+            Some("tool_error"),
+            "allowed",
+        ),
+        // a guardrail refuses these before any tool runs
+        (
+            "list_pods",
+            json!({"namespace": "kube-system"}),
+            "read",
+            Some("permission_denied"),
+            "denied",
+        ),
+        (
+            "get_monitoring",
+            json!({"namespace": "kube-system", "deployment_name": "web"}),
+            "read",
+            Some("permission_denied"),
+            "denied",
+        ),
+        // mcp-k8s's workload policy refuses this one inside the library
+        (
+            "create_service",
+            json!({"namespace": "prod", "name": "web", "type": "LoadBalancer"}),
+            "write",
+            Some("permission_denied"),
+            "denied",
+        ),
+    ];
+    for (tool, args, action, error_type, decision) in cases {
+        let (_, captured) = capture(post(&state, HeaderMap::new(), call(tool, args))).await;
+        let r = one_request(&captured, tool);
+        assert_eq!(
+            r.metric_field(semconv::MCP_METHOD_NAME),
+            Some(semconv::TOOLS_CALL),
+            "{tool}"
+        );
+        assert_eq!(r.metric_field(semconv::GEN_AI_TOOL_NAME), Some(tool));
+        assert_eq!(
+            r.metric_field(semconv::MCP_K8S_ACTION),
+            Some(action),
+            "{tool}"
+        );
+        assert_eq!(r.metric_field(semconv::ERROR_TYPE), error_type, "{tool}");
+        assert_eq!(
+            r.metric_field(semconv::MCP_K8S_DECISION),
+            Some(decision),
+            "{tool}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn other_methods_are_one_span_one_metric_event_one_log_line() {
     let state = echo_state().await;
@@ -443,6 +536,80 @@ async fn a_failed_initialize_starts_no_session() {
     assert!(headers.get(SESSION_HEADER).is_none());
 }
 
+/// A 2026-07-28 `tools/call`, with its standard headers and any `extra`
+/// ones.
+fn modern_call(tool: &str, extra: &[(&'static str, &str)]) -> (HeaderMap, Value) {
+    let mut msg = call(tool, json!({}));
+    msg["params"]["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "modern-client", "version": "9.1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+    headers.insert("mcp-method", "tools/call".parse().unwrap());
+    headers.insert("mcp-name", tool.parse().unwrap());
+    for (name, value) in extra {
+        headers.insert(*name, value.parse().unwrap());
+    }
+    (headers, msg)
+}
+
+/// A 2026-07-28 request describes its client and version in its own
+/// `_meta`: the span says so, with no session, even when the client sends a
+/// session id deckwatch issued.
+#[tokio::test]
+async fn a_2026_07_28_request_labels_itself_from_its_meta() {
+    let state = echo_state().await;
+    let init = message(
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": "old-client", "version": "1"}}),
+    );
+    let (headers, _) = post(&state, HeaderMap::new(), init).await;
+    let session = headers[SESSION_HEADER].to_str().unwrap().to_string();
+
+    let (headers, msg) = modern_call("list_templates", &[(SESSION_HEADER, &session)]);
+    let ((headers, body), captured) = capture(post(&state, headers, msg)).await;
+    assert_eq!(body["result"]["resultType"], "complete", "{body}");
+    assert!(headers.get(SESSION_HEADER).is_none());
+    let r = one_request(&captured, "list_templates");
+    assert_eq!(
+        r.span_field(semconv::MCP_K8S_CLIENT_NAME),
+        Some("modern-client")
+    );
+    assert_eq!(r.span_field(semconv::MCP_K8S_CLIENT_VERSION), Some("9.1"));
+    assert_eq!(
+        r.span_field(semconv::MCP_PROTOCOL_VERSION),
+        Some("2026-07-28")
+    );
+    assert!(r.span_field(semconv::MCP_SESSION_ID).is_none());
+    assert!(!captured.haystack().contains("old-client"));
+}
+
+/// Requests refused before dispatch, and dropped notifications, are still
+/// one span, one metric event and one log line each, with the refusal's
+/// code as the error type.
+#[tokio::test]
+async fn refused_and_dropped_2026_07_28_messages_are_one_request_each() {
+    let state = echo_state().await;
+    // A tools/call whose Mcp-Name disagrees with its body never runs a tool.
+    let (headers, msg) = modern_call("list_templates", &[("mcp-name", "list_plugins")]);
+    let ((_, body), captured) = capture(post(&state, headers, msg)).await;
+    assert_eq!(body["error"]["code"], -32020, "{body}");
+    let r = one_request(&captured, "tools/call list_templates");
+    assert_eq!(r.metric_field(semconv::ERROR_TYPE), Some("-32020"));
+
+    let notification = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+    "params": {"requestId": 7, "_meta": {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }}});
+    let ((_, body), captured) = capture(post(&state, HeaderMap::new(), notification)).await;
+    assert_eq!(body, Value::Null);
+    let r = one_request(&captured, "notifications/cancelled");
+    assert_eq!(r.metric_field(semconv::ERROR_TYPE), None);
+}
+
 // ---------------------------------------------------------------------------
 // Prometheus counters
 // ---------------------------------------------------------------------------
@@ -476,10 +643,15 @@ fn counter(exposition: &str, series: &str) -> Option<u64> {
         .and_then(|v| v.parse().ok())
 }
 
+/// `deckwatch_mcp_tool_calls_total` counts the tool calls deckwatch serves
+/// itself, never the ones mcp-k8s runs, including those a deckwatch tool
+/// hands on. mcp-k8s 0.8 no longer counts those in Prometheus metrics of its
+/// own: the OpenTelemetry duration metric counts every call once, whoever
+/// serves it (see `the_duration_metric_names_every_tool_call_and_its_outcome`).
 #[test]
-fn a_tool_call_is_counted_once() {
+fn deckwatch_counts_only_the_tool_calls_it_serves() {
     let text = prometheus_after(vec![
-        // Interceptors that hand the call to mcp-k8s: counted by mcp-k8s.
+        // Interceptors that hand the call to mcp-k8s.
         call(
             "create_deployment",
             json!({"namespace": "prod", "name": "web", "image": "nginx"}),
@@ -488,7 +660,7 @@ fn a_tool_call_is_counted_once() {
             "restart_deployment",
             json!({"namespace": "prod", "name": "web"}),
         ),
-        // deckwatch serves these itself: counted by deckwatch.
+        // deckwatch serves these itself.
         call(
             "exec_pod",
             json!({"namespace": "prod", "pod_name": "web-1", "command": "ls"}),
@@ -507,30 +679,20 @@ fn a_tool_call_is_counted_once() {
             &format!("deckwatch_mcp_tool_calls_total{{tool=\"{tool}\",status=\"{status}\"}}"),
         )
     };
-    let library = |tool: &str, status: &str| {
-        counter(
-            &text,
-            &format!("mcp_k8s_tool_calls_total{{tool=\"{tool}\",status=\"{status}\"}}"),
-        )
-    };
-    assert_eq!(library("create_deployment", "error"), Some(1), "{text}");
-    assert_eq!(library("restart_deployment", "error"), Some(1), "{text}");
-    assert_eq!(library("list_pods", "error"), Some(1), "{text}");
     assert_eq!(deckwatch("exec_pod", "error"), Some(1), "{text}");
     assert_eq!(deckwatch("update_deployment", "error"), Some(1), "{text}");
     assert_eq!(deckwatch("list_templates", "ok"), Some(1), "{text}");
     for tool in ["create_deployment", "restart_deployment", "list_pods"] {
         assert!(
             !text.contains(&format!("deckwatch_mcp_tool_calls_total{{tool=\"{tool}\"")),
-            "{tool} counted twice:\n{text}"
+            "{tool} counted by deckwatch:\n{text}"
         );
     }
-    for tool in ["exec_pod", "update_deployment", "list_templates"] {
-        assert!(
-            !text.contains(&format!("mcp_k8s_tool_calls_total{{tool=\"{tool}\"")),
-            "{tool} counted twice:\n{text}"
-        );
-    }
+    // mcp-k8s 0.8 records nothing through the `metrics` facade.
+    assert!(
+        !text.lines().any(|line| line.starts_with("mcp_")),
+        "mcp-k8s series in /metrics:\n{text}"
+    );
 }
 
 #[test]

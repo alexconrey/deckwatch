@@ -52,6 +52,7 @@ src/                              # Rust backend (library + thin binary)
   telemetry.rs                    # Subscriber + optional OTLP export of deckwatch's
                                   #   own traces/logs/metrics (OTEL_* or settings,
                                   #   docs/TRACING.md); telemetry/endpoints.rs: precedence
+  otel_inject.rs                  # Per-application OTEL_* env injection (reconciler)
   entities/                       # SeaORM entity definitions
     settings.rs                   # settings table (key-value)
     applications.rs               # applications table
@@ -67,11 +68,16 @@ src/                              # Rust backend (library + thin binary)
     gitops.rs                     # GitOps config CRUD (DB-backed)
     logs.rs                       # Log streaming (SSE) + bulk history
     mcp.rs                        # MCP server (JSON-RPC 2.0, 34 deckwatch tools + mcp-k8s)
+    mcp_revision.rs               # MCP protocol revisions: 2026-07-28 next to 2025-11-25
+    mcp_deployments.rs            # MCP create/update_deployment with the plugin step
+    mcp_skills.rs                 # Agent Skills over MCP (built-in + plugin), instruction text
+    mcp_guardrails.rs             # mcp_tuning.guardrails → mcp-k8s ActionPermissions
     monitoring.rs                 # PodMonitor CRD management
     diagnostics.rs                # AI diagnostic job creation
     ai_fix.rs                     # AI fix job creation
     settings.rs                   # Settings CRUD (DB-backed)
     applications.rs               # Application CRUD + members
+    app_observability.rs          # Application Observability section (PodMonitors, OTel injection)
     promote.rs                    # Cross-namespace promotion
     webhooks.rs                   # Git webhook receiver
     admission.rs                  # K8s validating webhook
@@ -106,6 +112,13 @@ helm/deckwatch/                   # Helm chart
     pvc-database.yaml             # SQLite PVC (conditional on storage type)
     servicemonitor.yaml           # Prometheus ServiceMonitor (optional)
     ...
+dashboards/                       # Grafana dashboards, imported by hand (not in the chart).
+                                  #   MCP panels read the OTLP histogram
+                                  #   mcp_server_operation_duration_seconds, filtered by a
+                                  #   job variable; tests/dashboard_validation.rs and
+                                  #   tests/deprecated_mcp_metrics.rs guard them
+skills/                           # deckwatch's built-in Agent Skills (one dir each, SKILL.md),
+                                  #   embedded at build time by src/handlers/mcp_skills.rs
 docs/                             # Published documentation (mdBook)
   ARCHITECTURE.md                 # System architecture
   MCP.md                          # MCP integration guide
@@ -180,6 +193,12 @@ paths reach the same data:
 `DECKWATCH_REGISTRY_PUBLIC_URL` is the kubelet pull address (used in
 deployment image references). On production (EKS) the kubelet can
 resolve `.svc.cluster.local` natively, so no split is needed.
+
+Builds reach the internal URL over plain HTTP, and the public URL over
+plain HTTP only when it's in-cluster or local (`check_plain_http_registry`
+in `watcher.rs`). Any other public URL is an ingress with TLS. Never mark
+an HTTPS registry insecure: Kaniko then races `http://` against `https://`,
+and an HTTP-to-HTTPS redirect breaks its pushes (#419).
 
 ### Frontend dev (standalone)
 
@@ -341,8 +360,19 @@ refuses a tag that doesn't match all of the versions.
 
 ## MCP Server
 
-Deckwatch exposes an MCP endpoint at `POST /mcp` (JSON-RPC 2.0, MCP 2025-11-25 spec).
+Deckwatch exposes an MCP endpoint at `POST /mcp` (JSON-RPC 2.0), serving MCP
+protocol revisions 2026-07-28 and 2025-11-25 side by side.
 Claude Code connects via `claude mcp add --transport http <name> <url>/mcp`.
+
+`src/handlers/mcp_revision.rs` decides per request with mcp-k8s's helpers
+(`mcp_k8s::mcp::revision`, `streamable_http`, `extension`): a request whose
+`params._meta` carries `io.modelcontextprotocol/protocolVersion` is served
+statelessly per 2026-07-28 (`server/discover`, result envelopes and caching
+hints, header checks, no sessions); `initialize` and everything else go to the
+2025-11-25 path in `handle_mcp`, which must stay as it was
+(`initialize_is_unchanged` in `mcp_revision_tests.rs` pins it). The JSON-RPC
+types are mcp-k8s's (`mcp_k8s::mcp::JsonRpcError` carries `data`). MCP
+extensions are 2026-07-28 only (`mcp_revision::extensions()`).
 
 34 deckwatch-specific tools (`deckwatch_tool_definitions()` in
 `src/handlers/mcp.rs`) plus 200+ upstream K8s tools from mcp-k8s (deployments,
@@ -362,10 +392,37 @@ pods, services, ingresses, secrets, configmaps, RBAC, CRDs, etc.):
   `deprovision_resource`, `refresh_resource`
 
 `submit_agent_feedback` is listed only when agent feedback is enabled in
-settings. Deckwatch also replaces the upstream `update_deployment`,
-`create_pod`, `apply_manifest` and `exec_pod` with its own implementations, and
-intercepts `create_deployment`, `delete_deployment`, `scale_deployment` and
-`restart_deployment` to audit-log them.
+settings. Deckwatch also serves four mcp-k8s tools itself:
+
+- `create_deployment` and `update_deployment` run mcp-k8s's own tool. With any
+  plugin loaded, that tool's write is held back and deckwatch writes once with
+  the plugins' changes (`src/handlers/mcp_deployments.rs`).
+  `update_deployment` also takes `service_account`.
+- `apply_manifest` and `exec_pod` are deckwatch's own implementations.
+
+Every call, deckwatch's or mcp-k8s's, is audit-logged at the MCP choke point.
+
+**Skills** come from the MCP Skills extension (protocol 2026-07-28 only;
+`src/handlers/mcp_skills.rs`).
+
+- **What's served:** mcp-k8s's bundled `safe-rollout`; deckwatch's own skills
+  from the top-level `skills/` directory, embedded with `include_str!` in
+  `OWN_SKILLS` (a test fails if a file there isn't embedded); and the skills of
+  loaded plugins.
+- **Checks:** the built-in skills are linted against every tool `tools/list`
+  can show. Plugin skills must be named `<plugin>-...`, can't take a built-in
+  name, and go away when the plugin is disabled. At most 100 are served.
+- **Instructions:** they open with `RULES`, `SKILL_POINTERS` and
+  `KUBERNETES_TOOLS` from `mcp_skills.rs`, before the operator's guidance,
+  because clients keep only the first 2,048 characters. Tests pin the order
+  and the length. Tool descriptions for common tasks point at their skill
+  (`TOOL_HINTS`).
+
+The mcp-k8s permissions (workload policy, `apply_manifest`, Secret values,
+privileged CSRs, secure defaults) come from the `mcp_tuning.guardrails`
+settings (`src/handlers/mcp_guardrails.rs`), read on every `tools/list` and
+`tools/call`; `tools/list` is built from them (`listed_tools()`), so it never
+lists a tool deckwatch doesn't serve. See "Guardrails" in `docs/MCP.md`.
 
 ## Plugins
 
@@ -380,23 +437,62 @@ plugins.
   or the MCP plugin tools). The WASM comes from a GitHub file or release, a URL,
   or `POST /api/plugins/{name}/upload`. Enabled plugins load at startup and on
   settings changes. They run in extism with WASI disabled, and outbound HTTP is
-  limited to each plugin's `allowed_hosts`.
-- **Per deployment:** every loaded plugin's `apply()` runs when a deployment is
-  created or updated through the REST API (`POST`/`PUT` handlers in
-  `src/handlers/deployments.rs`; MCP `create_deployment` does not run them).
-  Each plugin decides whether to act, usually based on deployment annotations
-  that it defines.
+  limited to each plugin's `allowed_hosts`. Every call has a time limit,
+  `DECKWATCH_PLUGIN_CALL_TIMEOUT` (60 s by default, 1 to 3600); extism stops a
+  call that runs past it, and the call fails with `plugin.timeout`.
+- **Per deployment:** every loaded plugin's `apply()` runs when a Deployment is
+  written through any of these:
+  - the REST API (`POST`/`PUT` in `src/handlers/deployments.rs`);
+  - MCP `create_deployment` or `update_deployment`;
+  - an application's starter Deployment (`create_application`, REST and MCP).
+
+  All of them go through `deployments::run_plugins()`, so the Deployment is
+  written once, with the plugins' changes. These writes skip plugins until
+  #283's mutating admission webhook:
+  - the YAML editor, kubectl and GitOps, and image updates after a build;
+  - MCP `apply_manifest`;
+  - clone and promote;
+  - single-field actions: scale, restart, rollback, probes, containers, and
+    MCP `update_deployment_labels`/`_annotations`/`_affinity`.
+
+  "Which writes run plugins" in `docs/PLUGINS.md` keeps that list. Each plugin
+  decides whether to act, usually from annotations it defines on the
+  Deployment itself (`metadata.annotations`, not the pod template's).
 - **Per application:** plugins that declare resources are provisioned from the
   application's Infrastructure tab or with MCP `provision_resource`.
   `reconcile_application_plugins()` in `src/watcher.rs` then server-side-applies
   their env vars and sidecars to every Deployment and CronJob labelled
   `deckwatch.io/application=<app>`, every 10 s. Associations (`associate_plugin`,
   Plugins tab) are stored, but neither path reads them.
-- Plugin output can include Kubernetes objects of any kind. Deckwatch
-  server-side-applies them with its own credentials.
+- **Kubernetes objects.** Plugin output can include objects of any kind.
+  Deckwatch server-side-applies them with its own credentials. There is no
+  policy gate yet (#308); the one refusal is a `default` ServiceAccount, in any
+  namespace.
+- **ServiceAccounts.** A plugin can ask for them: `wants_service_account` from
+  `apply()`, or `wants_service_accounts` from `provision()`.
+  - Deckwatch creates them in the application's namespace, before the objects
+    (`apply_plugin_service_accounts` in `src/plugins.rs`).
+  - It refuses the namespace's `default` here too: every pod that names no
+    ServiceAccount runs as it.
+- **Skills:** a plugin's `metadata()` can carry Agent Skills (SDK 0.10.2
+  `skills`, built with `include_skill!`). `check_plugin_skills` in
+  `src/handlers/mcp_skills.rs` vets them when the plugin loads, and each
+  refusal is a plugin event. They're served over MCP while the plugin is
+  enabled (see "Skills" under MCP Server).
+- **Wire types** (`PluginContext`, `PluginResult`, `PluginMetadata`, the
+  provision and deprovision requests and results, `PluginEvent`,
+  `SidecarSpec`, ...) are deckwatch-plugin-sdk's, a git dependency pinned by
+  tag in `Cargo.toml`. `src/plugins.rs` re-exports them, so code names them
+  `crate::plugins::*`; don't copy or redefine them there. Host-only types
+  (`LoadedPlugin`, `ValidationResult`, `CallOutcome`, ...) stay in deckwatch.
+  `src/plugins_contract_tests.rs` pins the wire format: when bumping the tag,
+  keep it passing and add new fields to its samples. The SDK's enums are
+  `#[non_exhaustive]`, so a `match` on one needs a `_` arm.
 
 Key files: `src/plugins.rs` (fetch, execute, merge), `src/handlers/plugins.rs`
-(`/api/plugins`), `src/handlers/applications.rs` (associations),
+(`/api/plugins`), `src/handlers/deployments.rs` (`run_plugins`, the plugin step
+of Deployment writes), `src/handlers/mcp_deployments.rs` (MCP Deployment
+writes), `src/handlers/applications.rs` (associations),
 `src/handlers/application_resources.rs` (provisioning), `src/watcher.rs`
 (reconciler), `PluginConfig` in `src/handlers/settings.rs`. Guide:
 `docs/PLUGINS.md`.
@@ -406,6 +502,18 @@ Key files: `src/plugins.rs` (fetch, execute, merge), `src/handlers/plugins.rs`
 - **Prometheus monitoring**: runtime setting in DB (Settings → Observability)
 - **Container registry**: controlled by `registry.enabled` in Helm values (not settings page)
 - **AI providers**: server-side toggles in DB (Settings → AI Providers)
+- **Per-application OpenTelemetry injection**: off by default; the
+  application's Observability tab (`applications.observability` in the DB).
+  `src/otel_inject.rs`, run by the watcher every cycle, sets the `OTEL_*`
+  variables on the primary container of the application's Deployments,
+  StatefulSets and CronJobs, with the endpoints from Settings → Observability
+  only (never deckwatch's own `OTEL_*` variables). It never overwrites a value
+  the workload sets in its `env` (it can't see `envFrom`), records what it set
+  in the `observability.deckwatch.io/otel-env` annotation, and removes only
+  that.
+  It patches with strategic merge patches conditional on `resourceVersion`,
+  not server-side apply: SSA would delete a user's value when giving up a
+  variable the user edited.
 - **deckwatch's own telemetry**: off unless an OTLP endpoint is set, through
   `OTEL_EXPORTER_OTLP_ENDPOINT` (or a per-signal endpoint, Helm
   `telemetry.otlp.*`) or Settings → Observability (`observability.otlp_endpoint`
@@ -418,7 +526,9 @@ Key files: `src/plugins.rs` (fetch, execute, merge), `src/handlers/plugins.rs`
 - Code logs with `tracing`; libraries in the process (mcp-k8s, extism plugin
   log lines under `extism::pdk`) do the same. `src/logging.rs` holds the
   default filter. With `RUST_LOG` unset, it keeps `deckwatch`, `tower_http`,
-  `mcp_k8s` and `extism::pdk` at info and `opentelemetry` at warn.
+  `mcp_k8s` and `extism::pdk` at info and `opentelemetry` at warn. mcp-k8s's
+  `mcp_k8s::audit` events are never written (`SUPPRESSED_TARGETS`): the MCP
+  audit rows (`src/handlers/mcp_audit.rs`) record those calls.
 - `src/telemetry.rs` builds the subscriber: JSON lines on stdout, plus
   OpenTelemetry layers, each off until its exporter is attached (endpoints
   from the environment at startup, from settings once the DB is read; a
