@@ -70,6 +70,7 @@ src/                              # Rust backend (library + thin binary)
     mcp.rs                        # MCP server (JSON-RPC 2.0, 34 deckwatch tools + mcp-k8s)
     mcp_revision.rs               # MCP protocol revisions: 2026-07-28 next to 2025-11-25
     mcp_deployments.rs            # MCP create/update_deployment with the plugin step
+    mcp_skills.rs                 # Agent Skills over MCP (built-in + plugin), instruction text
     mcp_guardrails.rs             # mcp_tuning.guardrails → mcp-k8s ActionPermissions
     monitoring.rs                 # PodMonitor CRD management
     diagnostics.rs                # AI diagnostic job creation
@@ -116,6 +117,8 @@ dashboards/                       # Grafana dashboards, imported by hand (not in
                                   #   mcp_server_operation_duration_seconds, filtered by a
                                   #   job variable; tests/dashboard_validation.rs and
                                   #   tests/deprecated_mcp_metrics.rs guard them
+skills/                           # deckwatch's built-in Agent Skills (one dir each, SKILL.md),
+                                  #   embedded at build time by src/handlers/mcp_skills.rs
 docs/                             # Published documentation (mdBook)
   ARCHITECTURE.md                 # System architecture
   MCP.md                          # MCP integration guide
@@ -399,6 +402,22 @@ settings. Deckwatch also serves four mcp-k8s tools itself:
 
 Every call, deckwatch's or mcp-k8s's, is audit-logged at the MCP choke point.
 
+**Skills** come from the MCP Skills extension (protocol 2026-07-28 only;
+`src/handlers/mcp_skills.rs`).
+
+- **What's served:** mcp-k8s's bundled `safe-rollout`; deckwatch's own skills
+  from the top-level `skills/` directory, embedded with `include_str!` in
+  `OWN_SKILLS` (a test fails if a file there isn't embedded); and the skills of
+  loaded plugins.
+- **Checks:** the built-in skills are linted against every tool `tools/list`
+  can show. Plugin skills must be named `<plugin>-...`, can't take a built-in
+  name, and go away when the plugin is disabled. At most 100 are served.
+- **Instructions:** they open with `RULES`, `SKILL_POINTERS` and
+  `KUBERNETES_TOOLS` from `mcp_skills.rs`, before the operator's guidance,
+  because clients keep only the first 2,048 characters. Tests pin the order
+  and the length. Tool descriptions for common tasks point at their skill
+  (`TOOL_HINTS`).
+
 The mcp-k8s permissions (workload policy, `apply_manifest`, Secret values,
 privileged CSRs, secure defaults) come from the `mcp_tuning.guardrails`
 settings (`src/handlers/mcp_guardrails.rs`), read on every `tools/list` and
@@ -455,6 +474,11 @@ plugins.
     (`apply_plugin_service_accounts` in `src/plugins.rs`).
   - It refuses the namespace's `default` here too: every pod that names no
     ServiceAccount runs as it.
+- **Skills:** a plugin's `metadata()` can carry Agent Skills (SDK 0.10.2
+  `skills`, built with `include_skill!`). `check_plugin_skills` in
+  `src/handlers/mcp_skills.rs` vets them when the plugin loads, and each
+  refusal is a plugin event. They're served over MCP while the plugin is
+  enabled (see "Skills" under MCP Server).
 - **Wire types** (`PluginContext`, `PluginResult`, `PluginMetadata`, the
   provision and deprovision requests and results, `PluginEvent`,
   `SidecarSpec`, ...) are deckwatch-plugin-sdk's, a git dependency pinned by
