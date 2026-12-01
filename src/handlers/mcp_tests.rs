@@ -1053,3 +1053,61 @@ async fn generate_local_build_shell_quotes_the_stored_gitops_fields() {
     assert!(argv.contains(&"./app;touch canary:/workspace"), "{argv:?}");
     assert!(argv.contains(&"--dockerfile=/workspace/Dockerfile$(touch canary)"));
 }
+
+// ---------------------------------------------------------------------------
+// list_applications
+// ---------------------------------------------------------------------------
+
+async fn state_with_applications() -> crate::state::AppState {
+    let state = build_test_state().await;
+    for (ns, name) in [("team-b", "api"), ("team-a", "web"), ("team-a", "api")] {
+        crate::db::ensure_application(&state.db, ns, name)
+            .await
+            .expect("insert application");
+    }
+    state
+}
+
+fn app_ids(rows: &[apps_entity::Model]) -> Vec<&str> {
+    rows.iter().map(|r| r.id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn find_applications_empty_namespace_lists_every_namespace() {
+    let state = state_with_applications().await;
+    let rows = find_applications(&state, "").await.expect("query");
+    assert_eq!(app_ids(&rows), ["team-a/api", "team-a/web", "team-b/api"]);
+}
+
+#[tokio::test]
+async fn find_applications_filters_by_namespace() {
+    let state = state_with_applications().await;
+    let rows = find_applications(&state, "team-a").await.expect("query");
+    assert_eq!(app_ids(&rows), ["team-a/api", "team-a/web"]);
+}
+
+#[tokio::test]
+async fn find_applications_empty_namespace_respects_allowlist() {
+    let mut state = state_with_applications().await;
+    state.allowed_namespaces = vec!["team-b".to_string()];
+    let rows = find_applications(&state, "").await.expect("query");
+    assert_eq!(app_ids(&rows), ["team-b/api"]);
+}
+
+#[tokio::test]
+async fn find_applications_rejects_namespace_outside_allowlist() {
+    let mut state = state_with_applications().await;
+    state.allowed_namespaces = vec!["team-b".to_string()];
+    let err = find_applications(&state, "team-a").await.unwrap_err();
+    assert!(err.contains("team-a"), "{err}");
+}
+
+#[test]
+fn list_applications_namespace_is_optional() {
+    let tool = deckwatch_tool_definitions()
+        .into_iter()
+        .find(|t| t["name"] == "list_applications")
+        .expect("list_applications defined");
+    assert!(tool["inputSchema"].get("required").is_none(), "{tool}");
+    assert!(tool["inputSchema"]["properties"]["namespace"].is_object());
+}
