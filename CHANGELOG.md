@@ -330,7 +330,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   deckwatch's rules for every client: check metrics before raising limits,
   HTTPS for GitOps, namespace-scoped Secrets, no hand-made IRSA annotations
   when the AWS RDS plugin is on. They add which skill to load for which task
-  ("before deploying or exposing an application, load deploy-app", ...), and
+  (`deploy-app` before deploying or exposing an application, ...), and
   carry mcp-k8s's guidance for its tools in a shorter form, so the whole
   default text is about 1,500 characters. `create_application`,
   `create_ingress`, `get_application`, `set_gitops`, `trigger_build` and

@@ -573,8 +573,8 @@ is enabled and loaded:
 The server instructions, which every client gets, keep deckwatch's rules
 (check metrics before raising limits, HTTPS for GitOps, Secrets are
 namespace-scoped, no hand-made IRSA annotations) and point at the matching
-skill: "before deploying or exposing an application, load deploy-app", "for
-a health check of an application, app-status", and so on. A few tool
+skill: `deploy-app` before deploying or exposing an application, `app-status`
+for a health check of an application, and so on. A few tool
 descriptions do the same: `create_application` and `create_ingress` point at
 `deploy-app`, `get_application` at `app-status` and `troubleshoot-app`,
 `set_gitops` and `trigger_build` at `gitops-builds`, and `update_deployment`
