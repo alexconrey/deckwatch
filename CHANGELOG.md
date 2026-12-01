@@ -150,7 +150,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `wants_service_accounts`), or returned a raw `default` ServiceAccount in
   `kubernetes_resources`. deckwatch now refuses both, the raw one in any
   namespace, and reports a `plugin.policy_rejected` error event against the
-  plugin. Part of #308.
+  plugin. Part of #308. (#438)
 - **MCP: `DECKWATCH_NAMESPACES` could be bypassed through mcp-k8s tools.**
   With an allowlist set, `delete_namespace` deleted any namespace (for
   example `kube-system`), `drain_node` evicted pods in every namespace on the
