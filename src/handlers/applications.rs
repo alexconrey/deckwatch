@@ -24,6 +24,7 @@ use crate::kube_ext::{
     ApplicationGitConfig, ApplicationSummary, CronJobSummary, DeploymentSummary,
 };
 use crate::metrics::K8sTimer;
+use crate::plugin_events::PluginEventReport;
 use crate::state::AppState;
 use crate::watcher::ann;
 
@@ -59,6 +60,17 @@ fn now_utc() -> sea_orm::prelude::DateTimeUtc {
 #[derive(Serialize)]
 pub struct ApplicationListResponse {
     pub applications: Vec<ApplicationSummary>,
+}
+
+/// Response of application create: the application, plus what the plugins
+/// that ran on its starter Deployment reported (warnings included, even on
+/// success).
+#[derive(Serialize, Debug)]
+pub struct ApplicationCreateResponse {
+    #[serde(flatten)]
+    pub application: ApplicationDetail,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugin_events: Vec<PluginEventReport>,
 }
 
 #[derive(Deserialize)]
@@ -232,7 +244,7 @@ pub async fn create(
     State(state): State<AppState>,
     Path(ns): Path<String>,
     Json(req): Json<ApplicationRequest>,
-) -> Result<(StatusCode, Json<ApplicationDetail>), AppError> {
+) -> Result<(StatusCode, Json<ApplicationCreateResponse>), AppError> {
     if req.name.is_empty() {
         return Err(AppError::BadRequest("name is required".to_string()));
     }
@@ -285,20 +297,28 @@ pub async fn create(
         .map_err(|e| AppError::BadRequest(format!("database error: {e}")))?;
 
     let should_seed = req.create_deployment.unwrap_or(false) || req.git.is_some();
+    let mut plugin_events = Vec::new();
     if should_seed {
         let template_id = req.template_id.as_deref().unwrap_or("web-app");
-        if let Err(e) =
-            create_seed_deployment(&state, &ns, &req.name, template_id, req.git.as_ref()).await
-        {
-            let _ = applications::Entity::delete_by_id(format!("{ns}/{}", req.name))
-                .exec(&state.db)
-                .await;
-            return Err(e);
+        match create_seed_deployment(&state, &ns, &req.name, template_id, req.git.as_ref()).await {
+            Ok(events) => plugin_events = events,
+            Err(e) => {
+                let _ = applications::Entity::delete_by_id(format!("{ns}/{}", req.name))
+                    .exec(&state.db)
+                    .await;
+                return Err(e);
+            }
         }
     }
 
-    let detail = get(State(state), Path((ns, req.name))).await?;
-    Ok((StatusCode::CREATED, detail))
+    let Json(application) = get(State(state), Path((ns, req.name))).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ApplicationCreateResponse {
+            application,
+            plugin_events,
+        }),
+    ))
 }
 
 pub async fn update(
@@ -584,13 +604,15 @@ fn seed_template(id: &str) -> SeedTemplate {
     }
 }
 
+/// Create the application's starter Deployment from a template. Plugins run
+/// on it as on any Deployment create; returns what they reported.
 async fn create_seed_deployment(
     state: &AppState,
     ns: &str,
     app_name: &str,
     template_id: &str,
     git: Option<&ApplicationGitConfig>,
-) -> Result<(), AppError> {
+) -> Result<Vec<PluginEventReport>, AppError> {
     let tmpl = seed_template(template_id);
 
     let mut labels = BTreeMap::new();
@@ -661,7 +683,7 @@ async fn create_seed_deployment(
         Some(annotations)
     };
 
-    let deployment = Deployment {
+    let mut deployment = Deployment {
         metadata: ObjectMeta {
             name: Some(app_name.to_string()),
             namespace: Some(ns.to_string()),
@@ -691,11 +713,20 @@ async fn create_seed_deployment(
     };
 
     let dep_api = state.deployments_api(ns)?;
+    // The plugin step of a Deployment create, as for any other.
+    let plugins = crate::handlers::deployments::run_plugins(
+        state,
+        ns,
+        &mut deployment,
+        crate::plugins::Trigger::DeploymentCreate,
+    )
+    .await;
+    let plugin_events = plugins.events();
     let t = K8sTimer::new("deployments", "create");
     let res = dep_api.create(&PostParams::default(), &deployment).await;
     t.finish(res.is_ok());
-    res?;
-    Ok(())
+    plugins.written(state, ns, &res?);
+    Ok(plugin_events)
 }
 
 fn build_resources(
