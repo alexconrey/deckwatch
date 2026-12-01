@@ -3083,6 +3083,11 @@ async fn tool_mcp_create_deployment(
     state: &AppState,
     args: &serde_json::Value,
 ) -> Result<String, String> {
+    // The Deployment's own annotations can't set deckwatch's bookkeeping, as
+    // through the REST API, with or without plugins.
+    if let Some(annotations) = args.get("annotations").and_then(|a| a.as_object()) {
+        super::deployments::check_bookkeeping(annotations.keys().map(String::as_str))?;
+    }
     if state.plugins.read().await.is_empty() {
         return mcp_k8s_tool(state, "create_deployment", args).await;
     }

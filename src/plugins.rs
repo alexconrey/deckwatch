@@ -56,8 +56,8 @@ pub use deckwatch_plugin_sdk::{
 // ── Annotation key prefixes ───────────────────────────────────────────────────
 
 // The Deployment annotations recording what each plugin's `apply()` added,
-// followed by the plugin's name. Deckwatch's bookkeeping: the REST API
-// refuses to change them (`deployments::refuse_bookkeeping`).
+// followed by the plugin's name. Deckwatch's bookkeeping: the REST API and MCP
+// refuse to change them (`deployments::check_bookkeeping`).
 
 /// The env var names a plugin added to the first container.
 pub(crate) const PLUGIN_ENV_ANNOTATION_PREFIX: &str = "deckwatch.plugin-env/";

@@ -750,28 +750,34 @@ fn is_bookkeeping_annotation(key: &str) -> bool {
         || BOOKKEEPING_ANNOTATIONS.contains(&key)
 }
 
-/// Refuse (400) a request that would change any of `keys` that is one of
-/// deckwatch's bookkeeping annotations, naming them all.
-fn refuse_bookkeeping<'a>(keys: impl IntoIterator<Item = &'a str>) -> Result<(), AppError> {
+/// Refuse a request that would change any of `keys` that is one of
+/// deckwatch's bookkeeping annotations: the error, naming them all. The one
+/// check for the Deployment's annotations from the REST API and MCP
+/// (`create_deployment`'s `annotations`).
+pub(crate) fn check_bookkeeping<'a>(keys: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
     let refused: Vec<&str> = keys
         .into_iter()
         .filter(|key| is_bookkeeping_annotation(key))
         .collect();
-    let message = match refused.as_slice() {
-        [] => return Ok(()),
-        [key] => format!(
+    match refused.as_slice() {
+        [] => Ok(()),
+        [key] => Err(format!(
             "annotation {key} is deckwatch's own bookkeeping (it records what plugins and \
              deckwatch's reconcilers changed) and can't be changed here; leave it out of \
              `annotations`"
-        ),
-        keys => format!(
+        )),
+        keys => Err(format!(
             "annotations {} are deckwatch's own bookkeeping (they record what plugins and \
              deckwatch's reconcilers changed) and can't be changed here; leave them out of \
              `annotations`",
             keys.join(", ")
-        ),
-    };
-    Err(AppError::BadRequest(message))
+        )),
+    }
+}
+
+/// [`check_bookkeeping`] for the REST API: 400.
+fn refuse_bookkeeping<'a>(keys: impl IntoIterator<Item = &'a str>) -> Result<(), AppError> {
+    check_bookkeeping(keys).map_err(AppError::BadRequest)
 }
 
 /// A new Deployment's annotations, from a create's `annotations` (`None` for

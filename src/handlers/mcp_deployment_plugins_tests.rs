@@ -3,6 +3,10 @@
 //! Deployment, Kubernetes objects, ServiceAccounts, status and events, in one
 //! write, behind mcp-k8s's guardrails. With no plugin loaded, MCP writes are
 //! mcp-k8s's, unchanged.
+//!
+//! The Deployment's own annotations, which opt it in to plugins, take
+//! effect in the write that sets them, through the REST API and MCP alike,
+//! and neither lets them change deckwatch's bookkeeping annotations.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1317,6 +1321,58 @@ async fn bookkeeping_annotations_are_refused() {
         .unwrap();
     let stored = cluster.stored();
     assert_eq!(stored["metadata"]["annotations"], unchanged);
+}
+
+/// MCP `create_deployment`'s `annotations` are the Deployment's own too: the
+/// opt-in annotation gets the plugin's changes into that create.
+#[tokio::test]
+async fn an_mcp_create_with_an_opt_in_annotation_runs_the_plugin_in_that_create() {
+    let cluster = Cluster::default();
+    let kube = cluster.kube();
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path(), vec![opt_in_vault()], Some(kube.client())).await;
+    let mut args = create_args();
+    args["annotations"] = json!({ OPT_IN: "true" });
+    let text = call(&state, "create_deployment", args).await.unwrap();
+    assert_warning_fenced(&split(&text).1);
+
+    assert_eq!(
+        sent(&kube, "POST", DEPLOYMENTS, false).len(),
+        1,
+        "one write"
+    );
+    let stored = cluster.stored();
+    assert_eq!(plugin_effects(&stored), expected_effects());
+    assert_eq!(stored["metadata"]["annotations"][OPT_IN], "true");
+}
+
+/// MCP `create_deployment` refuses deckwatch's bookkeeping annotations as
+/// the REST API does, with the same check, before mcp-k8s runs: with no
+/// plugin loaded too, when the call goes straight to mcp-k8s.
+#[tokio::test]
+async fn an_mcp_create_refuses_bookkeeping_annotations() {
+    for plugins in [vec![], vec![opt_in_vault()]] {
+        let loaded = !plugins.is_empty();
+        let cluster = Cluster::default();
+        let kube = cluster.kube();
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), plugins, Some(kube.client())).await;
+        let mut args = create_args();
+        args["annotations"] = json!({
+            OPT_IN: "true",
+            "deckwatch.plugin-sa/vault": "admin",
+            "plugins.deckwatch.io/fields-owner": "db-1",
+        });
+        let error = call(&state, "create_deployment", args).await.unwrap_err();
+        assert_eq!(
+            error,
+            "annotations deckwatch.plugin-sa/vault, plugins.deckwatch.io/fields-owner are \
+             deckwatch's own bookkeeping (they record what plugins and deckwatch's reconcilers \
+             changed) and can't be changed here; leave them out of `annotations`",
+            "plugins loaded: {loaded}"
+        );
+        assert!(kube.requests().is_empty(), "{:#?}", kube.requests());
+    }
 }
 
 // ---------------------------------------------------------------------------
