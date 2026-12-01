@@ -379,6 +379,18 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `max`. An MCP test checks, through the real `/mcp` handler, that every tool
   call is one `tools/call` observation of the duration histogram with its
   tool, action, error type and decision. (#427)
+- deckwatch uses deckwatch-plugin-sdk's types for what it exchanges with
+  plugins (`PluginContext`, `PluginResult`, `PluginMetadata`, the provision
+  and deprovision requests and results, events, sidecars), instead of its own
+  copies, which had drifted from the SDK's in both directions. The SDK is a
+  new dependency, pinned to v0.10.1 by git tag (its only dependencies are
+  serde and serde_json). The wire format doesn't change:
+  `src/plugins_contract_tests.rs` checks that plugin output deckwatch accepted
+  still parses to the same values, output it refused is refused with the same
+  message, and what deckwatch sends plugins, stores and serves is byte for
+  byte the same. Only a few `plugin.output_invalid` messages read
+  differently: they name the SDK's `EnvVarSource`, `SecretKeyRef` and
+  `ConfigMapKeyRef`, without deckwatch's `Spec` suffix. (#288)
 
 ## [0.7.0] - 2026-11-25
 

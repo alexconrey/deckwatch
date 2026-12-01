@@ -329,6 +329,8 @@ The `DELETE …/resources/{plugin}/{resource_id}` response and the MCP tool's re
 
 See [deckwatch-plugin-sdk](https://github.com/alexconrey/deckwatch-plugin-sdk) for the SDK crate and full development guide.
 
+deckwatch reads plugin output with the SDK's own types, at the version pinned in its `Cargo.toml`. Fields from a newer SDK that deckwatch's version doesn't have are ignored.
+
 ### Minimal plugin
 
 ```rust
