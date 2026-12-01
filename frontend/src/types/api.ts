@@ -1429,38 +1429,7 @@ export interface McpAuditDetail {
   duration_ms: number;
 }
 
-// --- MCP activity metrics (GET /api/prometheus/mcp_activity) ---
+// --- MCP activity page ---
 
+/** The time windows the MCP activity page offers. */
 export type McpActivityWindow = "1h" | "24h" | "7d";
-
-export interface TimePoint {
-  // Milliseconds since the epoch.
-  t: number;
-  v: number;
-}
-
-export interface LabeledSeries {
-  // The call outcome: "ok", "error" or "denied".
-  label: string;
-  points: TimePoint[];
-}
-
-export interface ToolActivity {
-  tool: string;
-  // Prometheus increase() over the window, so not always a whole number.
-  calls: number;
-  errors: number;
-  denied: number;
-  p95_seconds: number | null;
-}
-
-export interface McpActivityResponse {
-  window_seconds: number;
-  step_seconds: number;
-  calls_per_minute: LabeledSeries[];
-  apply_manifest_per_minute: LabeledSeries[];
-  p95_seconds: TimePoint[];
-  tools: ToolActivity[];
-  // Set when Prometheus isn't configured or a query failed.
-  unavailable_reason?: string;
-}

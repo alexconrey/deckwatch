@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { auditApi } from "@/api/audit";
-import { prometheusQueryApi } from "@/api/prometheusQuery";
 import { mockFetchOnce } from "../helpers/mockFetch";
 
 describe("auditApi", () => {
@@ -34,23 +33,5 @@ describe("auditApi", () => {
       limit: "50",
       cursor: "1795000000000000000~abc",
     });
-  });
-});
-
-describe("prometheusQueryApi.mcpActivity", () => {
-  it("asks for the window", async () => {
-    const fetchMock = mockFetchOnce({
-      body: {
-        window_seconds: 3600,
-        step_seconds: 60,
-        calls_per_minute: [],
-        apply_manifest_per_minute: [],
-        p95_seconds: [],
-        tools: [],
-      },
-    });
-    const r = await prometheusQueryApi.mcpActivity("1h");
-    expect(fetchMock.mock.calls[0][0]).toBe("/api/prometheus/mcp_activity?window=1h");
-    expect(r.window_seconds).toBe(3600);
   });
 });

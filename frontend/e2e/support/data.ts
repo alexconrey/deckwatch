@@ -18,7 +18,6 @@ import type {
   IngressDetail,
   IngressTemplate,
   MarketplaceCatalog,
-  McpActivityResponse,
   NodeSummary,
   ObservabilityStatus,
   OtlpSignalExport,
@@ -1266,45 +1265,6 @@ function mcpAudit(): AuditEntry[] {
       arguments: { name: "worker", namespace: "default", replicas: 40 },
     }),
   ];
-}
-
-/**
- * GET /api/prometheus/mcp_activity: tool calls following a daily curve
- * (busier in UTC working hours), a few errors and denials, and the per-tool
- * totals. Deterministic: no randomness, timestamps end at FIXED_NOW.
- */
-export function mcpActivity(window: string): McpActivityResponse {
-  const { seconds, step } = { "1h": { seconds: 3600, step: 60 }, "7d": { seconds: 604800, step: 1800 } }[window] ?? {
-    seconds: 86400,
-    step: 300,
-  };
-  const n = seconds / step;
-  const at = (i: number) => FIXED_NOW.getTime() - (n - 1 - i) * step * 1000;
-  const load = (t: number) => {
-    const d = new Date(t);
-    const hour = d.getUTCHours() + d.getUTCMinutes() / 60;
-    return 2 + 8 * Math.max(0, Math.sin(((hour - 6) / 12) * Math.PI));
-  };
-  const ok = Array.from({ length: n }, (_, i) => ({ t: at(i), v: Number(load(at(i)).toFixed(2)) }));
-  return {
-    window_seconds: seconds,
-    step_seconds: step,
-    calls_per_minute: [
-      { label: "ok", points: ok },
-      { label: "error", points: ok.map((p, i) => ({ t: p.t, v: i % 37 === 5 ? 0.4 : 0 })) },
-      { label: "denied", points: ok.map((p, i) => ({ t: p.t, v: i % 53 === 11 ? 0.2 : 0 })) },
-    ],
-    apply_manifest_per_minute: [{ label: "ok", points: ok.map((p) => ({ t: p.t, v: Number((p.v / 12).toFixed(3)) })) }],
-    p95_seconds: ok.map((p) => ({ t: p.t, v: Number((0.18 + p.v / 40).toFixed(3)) })),
-    tools: [
-      { tool: "list_pods", calls: 1840, errors: 3, denied: 0, p95_seconds: 0.11 },
-      { tool: "get_deployment", calls: 962, errors: 0, denied: 0, p95_seconds: 0.08 },
-      { tool: "get_pod_logs", calls: 411, errors: 6, denied: 0, p95_seconds: 0.93 },
-      { tool: "apply_manifest", calls: 57.4, errors: 1, denied: 2, p95_seconds: 0.81 },
-      { tool: "exec_pod", calls: 12, errors: 0, denied: 1, p95_seconds: 2.4 },
-      { tool: "delete_pod", calls: 4, errors: 0, denied: 4, p95_seconds: null },
-    ],
-  };
 }
 
 function agentFeedback(): AgentFeedbackItem[] {
