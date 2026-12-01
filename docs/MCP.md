@@ -591,7 +591,11 @@ The histogram then arrives as `mcp_server_operation_duration_seconds_bucket`,
 `_sum` and `_count`, with the labels `mcp_method_name`, `gen_ai_tool_name`,
 `gen_ai_operation_name`, `error_type`, `mcp_k8s_action` (`read`, `write`,
 `delete` or `exec`) and `mcp_k8s_decision` (`allowed` or `denied`). A denied
-call has `mcp_k8s_decision="denied"` and `error_type="permission_denied"`.
+call has `mcp_k8s_decision="denied"` and `error_type="permission_denied"`,
+whichever guardrail refused it: deckwatch's namespace allowlist, or mcp-k8s's
+permission settings or workload policy. (The audit log records refusals
+inside mcp-k8s with `outcome` `error` for now, so the MCP activity page's
+`denied` filter shows fewer calls than the dashboards' denied panels count.)
 
 **The `job` label.** The OTLP receiver sets `job` from deckwatch's resource:
 `<service.namespace>/<service.name>`, or just `<service.name>` without a

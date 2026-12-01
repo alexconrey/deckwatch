@@ -1632,7 +1632,7 @@
       "id": 46,
       "type": "stat",
       "title": "Denied Tool Calls",
-      "description": "Tool calls a guardrail refused before they ran (mcp_k8s.decision denied): deckwatch's namespace allowlist or mcp-k8s's permission settings. Non-zero values mean an MCP client asked for something outside its allowed scope; the MCP activity page lists each refused call.",
+      "description": "Tool calls a guardrail refused (mcp_k8s.decision denied): deckwatch's namespace allowlist, or mcp-k8s's permission settings and workload policy. Non-zero values mean an MCP client asked for something outside its allowed scope. The MCP activity page lists each call.",
       "gridPos": {
         "h": 4,
         "w": 6,
