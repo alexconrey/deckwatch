@@ -507,6 +507,8 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Dependencies
 
+- Rust 1.99 → 1.100, for the release image's `rust:1.100-bookworm` build
+  stages and the toolchain pinned in `rust-toolchain.toml`. (#406)
 - mcp-k8s v0.7.0 → v0.8.0: protocol revision 2026-07-28 and its helpers, and
   `get_pod_logs` `previous` (see Added); its Prometheus metrics are gone (see
   Upgrade notes). deckwatch now uses the library's JSON-RPC types, whose
