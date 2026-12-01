@@ -217,7 +217,17 @@ registry:
 
   service:
     port: 5000
+  # Address the kubelet pulls images from, used in deployment image
+  # references. Empty = the Service, <fullname>-registry.<ns>.svc.cluster.local:5000.
+  # Kaniko pushes here too unless internalUrl is set: over plain HTTP if it's
+  # in-cluster or local (a Service name, localhost, an IP), otherwise over
+  # HTTPS, as through an ingress with TLS.
   publicUrl: ""
+  # Optional in-cluster address Kaniko pushes to, always over plain HTTP,
+  # e.g. <fullname>-registry.<ns>.svc.cluster.local:5000. Set it when
+  # publicUrl isn't reachable from build pods, or is a hostname that serves
+  # the registry without TLS.
+  internalUrl: ""
   ingress:
     enabled: false
     className: ""
