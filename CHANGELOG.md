@@ -301,7 +301,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   chart sets from the downward API), else `HOSTNAME`, else a random UUID
   chosen at startup. A `service.instance.id` set in
   `OTEL_RESOURCE_ATTRIBUTES` (Helm `telemetry.otlp.resourceAttributes`) still
-  wins.
+  wins. (#433)
 - **Plugin calls no longer stall the server, so the pod stops restarting.**
   Plugins ran on the async runtime's worker threads, and a container CPU
   limit under 2 cores leaves the runtime a single worker. While a plugin ran
