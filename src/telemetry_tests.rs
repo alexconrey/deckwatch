@@ -438,7 +438,19 @@ fn attribute<'a>(
         .map(|kv| &kv.value)
 }
 
-/// An AppState whose kube client points at nothing (127.0.0.1:1).
+/// The in-memory database, migrated, on a single connection: closing it then
+/// waits for every query a request ran (see `mcp_tool_call`).
+async fn test_db() -> sea_orm::DatabaseConnection {
+    use sea_orm_migration::MigratorTrait as _;
+    let mut options = sea_orm::ConnectOptions::new("sqlite::memory:");
+    options.max_connections(1).sqlx_logging(false);
+    let db = sea_orm::Database::connect(options).await.unwrap();
+    crate::migrations::Migrator::up(&db, None).await.unwrap();
+    db
+}
+
+/// An AppState whose kube client points at nothing (127.0.0.1:1), with the
+/// [`test_db`] database.
 async fn test_state() -> crate::state::AppState {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let kubeconfig: kube::config::Kubeconfig = serde_yaml::from_str(
@@ -474,7 +486,7 @@ users:
         registry_internal_url: None,
         registry_enabled: false,
         ai_rate_limiter: crate::rate_limit::RateLimiter::default(),
-        db: crate::db::connect("sqlite::memory:").await.unwrap(),
+        db: test_db().await,
         encryption_key: String::new(),
         plugins: Arc::new(tokio::sync::RwLock::new(vec![])),
         plugin_patch_fingerprints: Arc::new(tokio::sync::Mutex::new(Default::default())),
@@ -814,7 +826,8 @@ fn a_signal_is_attached_once() {
 const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 const OTHER_TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
 
-/// POST a `tools/call` of `list_templates` to the real `/mcp` handler.
+/// POST a `tools/call` of `list_templates` to the real `/mcp` handler, and
+/// return once its request span has ended (and so has been exported).
 async fn mcp_tool_call(params_meta: Option<&str>, header: Option<&str>) {
     let mut params = serde_json::json!({ "name": "list_templates", "arguments": {} });
     if let Some(traceparent) = params_meta {
@@ -828,14 +841,21 @@ async fn mcp_tool_call(params_meta: Option<&str>, header: Option<&str>) {
     if let Some(traceparent) = header {
         headers.insert("traceparent", traceparent.parse().unwrap());
     }
-    let response = crate::handlers::mcp::handle_mcp(
-        axum::extract::State(test_state().await),
-        headers,
-        axum::Json(request),
-    )
-    .await;
+    let state = test_state().await;
+    let db = state.db.clone();
+    let response =
+        crate::handlers::mcp::handle_mcp(axum::extract::State(state), headers, axum::Json(request))
+            .await;
     let response = axum::response::IntoResponse::into_response(response);
     assert_eq!(response.status(), StatusCode::OK);
+    // A span ends, and is exported, when its last handle is dropped, and the
+    // request span can outlive the handler: sqlx runs each SQLite query on
+    // the connection's worker thread, inside the caller's span, and drops
+    // that handle only after the caller has the result. Closing the
+    // database waits for its one connection to finish those queries. (With
+    // more connections, sqlx 0.8's `Pool::close` can return before closing
+    // one that is still being put back in the pool.)
+    db.close().await.unwrap();
 }
 
 fn mcp_span(otel: &InMemory) -> opentelemetry_sdk::trace::SpanData {
