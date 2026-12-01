@@ -532,13 +532,12 @@ fn deckwatch_tool_definitions() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "list_applications",
-            "description": "List all deckwatch applications in a namespace. Returns name, namespace, and member deployment names.",
+            "description": "List deckwatch applications in a namespace, or in every allowed namespace when namespace is omitted or empty. Returns name, namespace, and member deployment names.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "namespace": { "type": "string" }
+                    "namespace": { "type": "string", "description": "Kubernetes namespace. Omit or pass an empty string for all namespaces." }
                 },
-                "required": ["namespace"],
                 "additionalProperties": false
             }
         }),
@@ -1501,22 +1500,41 @@ async fn tool_get_gitops_status(
 // Application-level MCP tools
 // ---------------------------------------------------------------------------
 
+/// Application rows for `list_applications`. An empty `ns` means every
+/// namespace, matching the generic `list_*` tools; rows in namespaces outside
+/// the allowlist are dropped.
+async fn find_applications(state: &AppState, ns: &str) -> Result<Vec<apps_entity::Model>, String> {
+    if !ns.is_empty() && !state.is_namespace_allowed(ns) {
+        return Err(crate::error::AppError::NamespaceNotAllowed(ns.to_string()).to_string());
+    }
+    let mut query = apps_entity::Entity::find()
+        .order_by_asc(apps_entity::Column::Namespace)
+        .order_by_asc(apps_entity::Column::Name);
+    if !ns.is_empty() {
+        query = query.filter(apps_entity::Column::Namespace.eq(ns));
+    }
+    let rows = query
+        .all(&state.db)
+        .await
+        .map_err(|e| format!("database error: {e}"))?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| state.is_namespace_allowed(&row.namespace))
+        .collect())
+}
+
 async fn tool_list_applications(
     state: &AppState,
     args: &serde_json::Value,
 ) -> Result<String, String> {
-    let ns = args["namespace"].as_str().ok_or("namespace is required")?;
-
-    let rows = apps_entity::Entity::find()
-        .filter(apps_entity::Column::Namespace.eq(ns))
-        .all(&state.db)
-        .await
-        .map_err(|e| format!("database error: {e}"))?;
-
-    let dep_api = state.deployments_api(ns).map_err(|e| e.to_string())?;
+    let ns = args["namespace"].as_str().unwrap_or_default();
+    let rows = find_applications(state, ns).await?;
 
     let mut list = Vec::with_capacity(rows.len());
     for row in &rows {
+        let dep_api = state
+            .deployments_api(&row.namespace)
+            .map_err(|e| e.to_string())?;
         let lp = kube::api::ListParams::default()
             .labels(&format!("deckwatch.io/application={}", row.name));
         let deps = dep_api.list(&lp).await.map_err(|e| e.to_string())?;

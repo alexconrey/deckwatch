@@ -426,6 +426,13 @@ Changes merged since the last release are listed under `[Unreleased]`.
   plugins. See
   [docs/PLUGINS.md](docs/PLUGINS.md#which-writes-run-plugins). (Part of
   #283, #436)
+- **The MCP `list_applications` tool lists every namespace when
+  `namespace` is omitted or empty** (#432). It filtered on the literal
+  value, so `""` matched nothing and the tool reported no applications, while
+  the generic Kubernetes `list_*` tools treat an empty namespace as all
+  namespaces. `namespace` is now optional; across all namespaces, only
+  namespaces in the allowlist are listed, and results are sorted by namespace
+  and name. (#435)
 - **Builds no longer fail now and then with `NAME_UNKNOWN: unknown route`
   when the registry is behind an ingress with TLS.** deckwatch passed Kaniko
   `--insecure-registry`, and crane `--insecure`, for the public registry URL
