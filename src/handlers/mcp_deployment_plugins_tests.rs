@@ -881,3 +881,103 @@ async fn an_update_racing_another_change_starts_over() {
     assert_eq!(runs, 2, "the plugins ran for each attempt");
     assert_eq!(plugin_effects(&cluster.stored()), expected_effects());
 }
+
+// ---------------------------------------------------------------------------
+// ServiceAccounts
+// ---------------------------------------------------------------------------
+
+/// An update of only the ServiceAccount is deckwatch's own patch, which the
+/// guardrails don't check, with or without plugins: whether it's refused
+/// doesn't depend on the plugins loaded. With plugins, they run on it too.
+#[tokio::test]
+async fn a_service_account_update_runs_the_plugins_and_is_checked_as_before() {
+    // A Deployment that breaks a guardrail, so a checked update is refused.
+    let mut privileged = web();
+    privileged["spec"]["template"]["spec"]["hostNetwork"] = json!(true);
+    let args = json!({ "namespace": "shop", "name": "web", "service_account": "builder" });
+
+    for plugins in [vec![], vec![vault()]] {
+        let loaded = !plugins.is_empty();
+        let cluster = Cluster::with(privileged.clone());
+        let kube = cluster.kube();
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), plugins, Some(kube.client())).await;
+        let text = call(&state, "update_deployment", args.clone())
+            .await
+            .unwrap_or_else(|e| panic!("plugins loaded: {loaded}: {e}"));
+        let (head, events) = text
+            .split_once("\n\nPlugin events (")
+            .unwrap_or((text.as_str(), ""));
+        assert_eq!(head, "Deployment web updated in namespace shop");
+
+        let stored = cluster.stored();
+        let pod = &stored["spec"]["template"]["spec"];
+        assert_eq!(
+            pod["serviceAccountName"], "builder",
+            "plugins loaded: {loaded}"
+        );
+        if loaded {
+            // The plugin's own ServiceAccount doesn't replace the one the
+            // call set; everything else it asks for is there.
+            assert!(events.contains("kept service account builder"), "{events}");
+            let mut expected = expected_effects();
+            expected["service_account"] = json!("builder");
+            expected["annotations"]
+                .as_object_mut()
+                .unwrap()
+                .remove("deckwatch.plugin-sa/vault");
+            assert_eq!(plugin_effects(&stored), expected);
+            assert_eq!(sent(&kube, "PATCH", WEB, false).len(), 1, "one write");
+        } else {
+            assert!(events.is_empty(), "{events}");
+        }
+    }
+}
+
+/// mcp-k8s's secure defaults leave out the ServiceAccount token when a
+/// create names no ServiceAccount. A plugin that binds the pods to one gets
+/// its token mounted, as the REST API does and as mcp-k8s does for a
+/// ServiceAccount the call names; an explicit choice in the call stays.
+#[tokio::test]
+async fn a_plugin_service_account_gets_its_token_on_create() {
+    let automount = |args: Value| async move {
+        let cluster = Cluster::default();
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), vec![vault()], Some(cluster.kube().client())).await;
+        call(&state, "create_deployment", args).await.unwrap();
+        let stored = cluster.stored();
+        let pod = &stored["spec"]["template"]["spec"];
+        assert_eq!(pod["serviceAccountName"], "web-identity");
+        pod.get("automountServiceAccountToken").cloned()
+    };
+
+    assert_eq!(automount(create_args()).await, None);
+
+    let mut args = create_args();
+    args["automount_service_account_token"] = json!(false);
+    assert_eq!(automount(args).await, Some(json!(false)));
+
+    let mut args = create_args();
+    args["automountServiceAccountToken"] = json!(false);
+    assert_eq!(automount(args).await, Some(json!(false)));
+}
+
+// ---------------------------------------------------------------------------
+// The tool definition
+// ---------------------------------------------------------------------------
+
+/// Deckwatch serves `create_deployment` with mcp-k8s's definition, so audit
+/// rows record its arguments as mcp-k8s declares them.
+#[test]
+fn create_deployment_is_served_with_mcp_k8s_definition() {
+    let served = served_tool_definitions()
+        .into_iter()
+        .find(|t| t["name"] == "create_deployment")
+        .expect("create_deployment is served");
+    let upstream = mcp_k8s::resources::deployment::tool_definitions()
+        .into_iter()
+        .find(|t| t["name"] == "create_deployment")
+        .unwrap();
+    assert_eq!(served, upstream);
+    assert!(served["inputSchema"]["properties"]["annotations"].is_object());
+}

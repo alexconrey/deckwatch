@@ -16,7 +16,8 @@
 //!   its guardrails checked, and their changes join mcp-k8s's strategic merge
 //!   patch ([`PluginChanges`]). The patch carries the dry run's
 //!   resourceVersion, so a concurrent change fails the write (409); the whole
-//!   update is then tried again.
+//!   update is then tried again. An update of only the ServiceAccount is
+//!   deckwatch's own patch, unchecked as without plugins, dry-run the same way.
 //!
 //! A request the guardrails refuse never reaches a plugin. What the plugins
 //! add is checked against the guardrails too before the write. After the
@@ -73,6 +74,7 @@ pub(super) async fn create(
     let plugins =
         deployments::run_plugins(state, &ns, &mut deployment, Trigger::DeploymentCreate).await;
     if deployment != built {
+        mount_plugin_account_token(args, &built, &mut deployment);
         check_plugin_result(perms.workload_policy(), &deployment)?;
     }
 
@@ -86,31 +88,47 @@ pub(super) async fn create(
     Ok(with_plugin_output(text, &events))
 }
 
-/// MCP `update_deployment` with plugins loaded: mcp-k8s's patch, checked by
-/// its dry run, plus the plugins' changes to the result, sent once.
+/// What an MCP `update_deployment` with plugins loaded changes.
+pub(super) enum Update<'a> {
+    /// What mcp-k8s's `update_deployment` makes of these arguments: its
+    /// patch, checked against the guardrails by its dry run.
+    McpK8s(&'a Value),
+    /// Only the ServiceAccount, which deckwatch sets itself, without the
+    /// guardrails, as it does with no plugin loaded.
+    ServiceAccount {
+        namespace: &'a str,
+        name: &'a str,
+        service_account: &'a str,
+    },
+}
+
+/// MCP `update_deployment` with plugins loaded: the update's patch, plus the
+/// plugins' changes to what it produces, sent once.
 pub(super) async fn update(
     state: &AppState,
     perms: &ActionPermissions,
-    args: &Value,
+    update: Update<'_>,
 ) -> Result<String, String> {
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let held = hold_write(state, perms, "update_deployment", args).await?;
-        let (Some(dry_run), true) = (
-            held.dry_run.as_ref(),
-            held.method == Method::PATCH
-                && held.content_type.as_deref() == Some(STRATEGIC_MERGE_PATCH),
-        ) else {
-            return Err(held.unexpected("update_deployment"));
+        // What the patch produces, from a server-side dry run, and the patch
+        // with that result's resourceVersion as its precondition.
+        let (preview, mut patch) = match &update {
+            Update::McpK8s(args) => mcp_k8s_update(state, perms, args).await?,
+            Update::ServiceAccount {
+                namespace,
+                name,
+                service_account,
+            } => service_account_update(state, namespace, name, service_account).await?,
         };
-        let preview: Deployment = parse(dry_run, "the dry run's Deployment")?;
-        let mut patch: Value = parse(&held.body, "the patch")?;
         let (Some(ns), Some(name)) = (
             preview.metadata.namespace.clone(),
             preview.metadata.name.clone(),
         ) else {
-            return Err("the dry run returned a Deployment without a name".to_string());
+            return Err(
+                "the dry run returned a Deployment without a namespace or name".to_string(),
+            );
         };
         let api = state.deployments_api(&ns).map_err(|e| e.to_string())?;
 
@@ -118,7 +136,9 @@ pub(super) async fn update(
         let plugins =
             deployments::run_plugins(state, &ns, &mut planned, Trigger::DeploymentUpdate).await;
         if planned != preview {
-            check_plugin_result(perms.workload_policy(), &planned)?;
+            if matches!(update, Update::McpK8s(_)) {
+                check_plugin_result(perms.workload_policy(), &planned)?;
+            }
             PluginChanges::between(&preview, &planned)?.add_to(&mut patch)?;
         }
 
@@ -129,7 +149,12 @@ pub(super) async fn update(
         t.finish(result.is_ok());
         match result {
             Ok(written) => {
-                let text = summary(&written)?;
+                let text = match update {
+                    Update::McpK8s(_) => summary(&written)?,
+                    Update::ServiceAccount { .. } => {
+                        format!("Deployment {name} updated in namespace {ns}")
+                    }
+                };
                 let events = plugins.events();
                 plugins.written(state, &ns, &written);
                 return Ok(with_plugin_output(text, &events));
@@ -140,6 +165,83 @@ pub(super) async fn update(
                 tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt))).await;
             }
             Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// mcp-k8s's `update_deployment`, its write held back: the result of its dry
+/// run, which its guardrails checked, and the patch it would have sent.
+async fn mcp_k8s_update(
+    state: &AppState,
+    perms: &ActionPermissions,
+    args: &Value,
+) -> Result<(Deployment, Value), String> {
+    let held = hold_write(state, perms, "update_deployment", args).await?;
+    let (Some(dry_run), true) = (
+        held.dry_run.as_ref(),
+        held.method == Method::PATCH && held.content_type.as_deref() == Some(STRATEGIC_MERGE_PATCH),
+    ) else {
+        return Err(held.unexpected("update_deployment"));
+    };
+    Ok((
+        parse(dry_run, "the dry run's Deployment")?,
+        parse(&held.body, "the patch")?,
+    ))
+}
+
+/// The ServiceAccount-only update deckwatch makes itself, as a dry run, and
+/// the patch, conditional on the dry run's resourceVersion.
+async fn service_account_update(
+    state: &AppState,
+    ns: &str,
+    name: &str,
+    service_account: &str,
+) -> Result<(Deployment, Value), String> {
+    let api = state.deployments_api(ns).map_err(|e| e.to_string())?;
+    let mut patch = serde_json::json!({
+        "spec": { "template": { "spec": { "serviceAccountName": service_account } } }
+    });
+    let dry_run = PatchParams {
+        dry_run: true,
+        ..PatchParams::default()
+    };
+    let preview = api
+        .patch(name, &dry_run, &Patch::Strategic(&patch))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(rv) = &preview.metadata.resource_version {
+        patch["metadata"] = serde_json::json!({ "resourceVersion": rv });
+    }
+    Ok((preview, patch))
+}
+
+/// mcp-k8s's secure defaults leave the ServiceAccount token out
+/// (`automountServiceAccountToken: false`) when the call names no
+/// ServiceAccount, and mount it when the call names one. When a plugin binds
+/// the pods to one, mount its token, as the REST API does, unless the call
+/// set `automount_service_account_token` itself.
+fn mount_plugin_account_token(args: &Value, built: &Deployment, deployment: &mut Deployment) {
+    let schema = mcp_k8s::resources::deployment::tool_definitions()
+        .into_iter()
+        .find(|t| t["name"] == "create_deployment")
+        .map(|t| t["inputSchema"].clone())
+        .unwrap_or_default();
+    let set_by_call = mcp_k8s::resources::podspec::normalize_args(args, &schema)
+        .map_or(true, |args| {
+            args.get("automount_service_account_token").is_some()
+        });
+    let Some(before) = pod_spec(built) else {
+        return;
+    };
+    let defaulted = before.service_account_name.is_none()
+        && before.automount_service_account_token == Some(false);
+    if let Some(after) = deployment
+        .spec
+        .as_mut()
+        .and_then(|s| s.template.spec.as_mut())
+    {
+        if defaulted && !set_by_call && after.service_account_name.is_some() {
+            after.automount_service_account_token = None;
         }
     }
 }
@@ -220,15 +322,19 @@ impl HeldWrite {
 struct Seen {
     dry_run: Option<Bytes>,
     write: Option<HeldWrite>,
-    more_writes: bool,
+    /// The first write that wasn't the Deployment's, or a second one: it was
+    /// refused, not sent.
+    refused: Option<String>,
 }
 
 /// Run mcp-k8s's typed tool `tool` with its write held back. Its client
 /// sends reads and server-side dry runs to the API server, and keeps the
-/// first other request that writes, answering it as the API server would
-/// have: with the last dry run's result, or the posted object. So the tool
-/// builds the object or patch, validates it and runs its guardrails as
-/// always, and its refusals and API errors come back unchanged.
+/// Deployment write instead, answering it as the API server would have: with
+/// the last dry run's result, or the posted object. So the tool builds the
+/// object or patch, validates it and runs its guardrails as always, and its
+/// refusals and API errors come back unchanged. Any other write, or a second
+/// one, is refused and fails the call: nothing the tool writes reaches the
+/// API server.
 async fn hold_write(
     state: &AppState,
     perms: &ActionPermissions,
@@ -264,28 +370,40 @@ async fn hold_write(
         state.allowed_namespaces.clone(),
         perms.clone(),
     );
-    mcp_k8s::resources::deployment::handle_tool(&client, tool, args)
+    let result = mcp_k8s::resources::deployment::handle_tool(&client, tool, args)
         .await
-        .unwrap_or_else(|| Err(format!("unknown tool: {tool}")))?;
+        .unwrap_or_else(|| Err(format!("unknown tool: {tool}")));
 
     let seen = std::mem::take(&mut *lock(&seen));
-    match seen.write {
-        Some(_) if seen.more_writes => Err(format!(
-            "mcp-k8s's {tool} wrote more than once; deckwatch can't add plugins to that, \
-             so nothing was written"
-        )),
-        Some(write) => Ok(write),
-        None => Err(format!("mcp-k8s's {tool} wrote nothing")),
+    if let Some(request) = seen.refused {
+        return Err(format!(
+            "mcp-k8s's {tool} made a write deckwatch doesn't expect ({request}), so it can't \
+             add plugins to it; nothing was written"
+        ));
     }
+    result?;
+    seen.write
+        .ok_or_else(|| format!("mcp-k8s's {tool} wrote nothing"))
+}
+
+/// Whether `path` is a namespace's Deployments, or one Deployment.
+fn is_deployment_path(path: &str) -> bool {
+    matches!(
+        path.trim_matches('/').split('/').collect::<Vec<_>>()[..],
+        ["apis", "apps", "v1", "namespaces", _, "deployments"]
+            | ["apis", "apps", "v1", "namespaces", _, "deployments", _]
+    )
 }
 
 fn lock(seen: &Mutex<Seen>) -> std::sync::MutexGuard<'_, Seen> {
     seen.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keep a write instead of sending it, and answer it as the API server would.
+/// Keep the Deployment write instead of sending it, and answer it as the API
+/// server would. Refuse any other.
 async fn hold(seen: &Mutex<Seen>, request: Request<Body>) -> Result<Response<Body>, kube::Error> {
     let method = request.method().clone();
+    let path = request.uri().path().to_string();
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -293,12 +411,13 @@ async fn hold(seen: &Mutex<Seen>, request: Request<Body>) -> Result<Response<Bod
         .map(str::to_string);
     let body = request.into_body().collect_bytes().await?;
     let mut seen = lock(seen);
-    if seen.write.is_some() {
-        seen.more_writes = true;
+    if seen.write.is_some() || !is_deployment_path(&path) {
+        seen.refused
+            .get_or_insert_with(|| format!("{method} {path}"));
         let status = serde_json::json!({
             "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
             "reason": "InternalError", "code": 500,
-            "message": "deckwatch holds back all but the first write of an mcp-k8s tool",
+            "message": "deckwatch holds back an mcp-k8s tool's Deployment write and refuses any other",
         });
         return Ok(json_response(
             StatusCode::INTERNAL_SERVER_ERROR,

@@ -3088,12 +3088,21 @@ async fn tool_mcp_update_deployment(
         );
     }
 
-    // With plugins loaded, the update is one write through mcp-k8s's checks,
-    // with the plugins' changes added. mcp-k8s takes `service_account` as
-    // its service_account_name, so it's in that write too.
+    // With plugins loaded, the update is one write with the plugins' changes
+    // added: through mcp-k8s's checks, which take `service_account` as its
+    // service_account_name, or, for a ServiceAccount alone, deckwatch's own
+    // patch, as below.
     if !state.plugins.read().await.is_empty() {
         let perms = current_mcp_permissions(state).await;
-        return mcp_deployments::update(state, &perms, args).await;
+        let update = match &service_account {
+            Some(sa) if !has_other_updates => mcp_deployments::Update::ServiceAccount {
+                namespace: ns,
+                name,
+                service_account: sa,
+            },
+            _ => mcp_deployments::Update::McpK8s(args),
+        };
+        return mcp_deployments::update(state, &perms, update).await;
     }
 
     let result = if has_other_updates {
