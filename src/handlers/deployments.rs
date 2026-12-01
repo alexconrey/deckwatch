@@ -556,23 +556,27 @@ fn spawn_plugin_followups(
     let ns = ns.to_string();
     let application_id = (!application.is_empty()).then(|| format!("{ns}/{application}"));
     tokio::spawn(async move {
-        let failures = crate::plugins::apply_kubernetes_resources(
-            &report.kubernetes_resources,
+        // ServiceAccounts first: the objects may run as one.
+        let mut failures = crate::plugins::apply_plugin_service_accounts(
+            &report.wanted_service_accounts,
+            &ns,
             &kube_client,
             &telemetry,
         )
         .await;
+        failures.extend(
+            crate::plugins::apply_kubernetes_resources(
+                &report.kubernetes_resources,
+                &kube_client,
+                &telemetry,
+            )
+            .await,
+        );
         if let Some(application_id) = application_id {
             for update in crate::plugin_status::failures_by_plugin(&application_id, failures) {
                 telemetry.report(update);
             }
         }
-        crate::plugins::apply_wanted_service_accounts(
-            &report.wanted_service_accounts,
-            &ns,
-            &kube_client,
-        )
-        .await;
     });
 }
 
