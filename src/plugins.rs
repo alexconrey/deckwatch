@@ -48,9 +48,10 @@ use crate::state::AppState;
 
 pub use deckwatch_plugin_sdk::{
     ConfigField, ConfigFieldType, EnvVarSpec, EventSeverity, KubernetesObjectRef, McpTuningField,
-    PluginContext, PluginEvent, PluginMetadata, PluginResource, PluginResult, ProvisioningStatus,
-    ResourceDeprovisionRequest, ResourceDeprovisionResult, ResourceProvisionRequest,
-    ResourceProvisionResult, SidecarSpec, VolumeMountSpec, VolumeSpec, WantsServiceAccount,
+    PluginContext, PluginEvent, PluginMetadata, PluginResource, PluginResult, PluginSkill,
+    ProvisioningStatus, ResourceDeprovisionRequest, ResourceDeprovisionResult,
+    ResourceProvisionRequest, ResourceProvisionResult, SidecarSpec, VolumeMountSpec, VolumeSpec,
+    WantsServiceAccount,
 };
 
 // ── Annotation key prefixes ───────────────────────────────────────────────────
@@ -547,6 +548,19 @@ async fn load_plugin(
             metadata.name = cfg.name.clone();
         }
         plugin.metadata = metadata;
+    }
+
+    // Keep only the skills deckwatch can serve; each one it can't is a
+    // warning. They're served while the plugin stays loaded.
+    let (skills, skill_events) = crate::handlers::mcp_skills::check_plugin_skills(
+        &plugin.metadata.name,
+        std::mem::take(&mut plugin.metadata.skills),
+        &meta.scrubber,
+    );
+    plugin.metadata.skills = skills;
+    if !skill_events.is_empty() {
+        telemetry.log_events(&cfg.name, Export::Metadata.as_str(), &skill_events);
+        events.extend(skill_events);
     }
 
     // Enforce min_deckwatch_version before accepting the plugin.
@@ -1085,37 +1099,54 @@ pub async fn apply_plugins(
 
 /// Create or patch the ServiceAccounts plugins asked for (`WantsServiceAccount`
 /// from `apply()` or `provision()`) in `namespace`, through deckwatch's own
-/// ServiceAccount handler: plugins never create ServiceAccounts themselves.
-/// Failures never fail the request; each is returned as a
-/// `plugin.k8s_apply_failed` event against the plugin that asked, and logged.
+/// ServiceAccount handler, which sets the labels and only ever adds the IRSA
+/// annotation. The namespace's `default` ServiceAccount is refused: every pod
+/// that doesn't name a ServiceAccount runs as it, so a plugin's IAM role on it
+/// would reach all of them.
+///
+/// Nothing here fails the request. Each refusal (`plugin.policy_rejected`) and
+/// failure (`plugin.k8s_apply_failed`) is returned as an error event against
+/// the plugin that asked, and logged.
 pub async fn apply_plugin_service_accounts(
     accounts: &[PluginServiceAccount],
     namespace: &str,
     kube_client: &kube::Client,
     telemetry: &PluginTelemetry,
 ) -> Vec<PluginEventReport> {
+    use crate::handlers::serviceaccounts::{ensure_service_account, DEFAULT_SERVICE_ACCOUNT};
+
     let mut failures = Vec::new();
     for account in accounts {
         let name = &account.wanted.name;
-        let Err(e) = crate::handlers::serviceaccounts::ensure_service_account(
-            kube_client,
-            namespace,
-            name,
-            &account.wanted.irsa_role_arn,
-        )
-        .await
-        else {
-            metrics::record_plugin_k8s_resource("ServiceAccount", "ok");
-            continue;
+        let (code, message) = if name == DEFAULT_SERVICE_ACCOUNT {
+            (
+                codes::POLICY_REJECTED,
+                refused_default_service_account(namespace),
+            )
+        } else {
+            match ensure_service_account(
+                kube_client,
+                namespace,
+                name,
+                &account.wanted.irsa_role_arn,
+            )
+            .await
+            {
+                Ok(()) => {
+                    metrics::record_plugin_k8s_resource("ServiceAccount", "ok");
+                    continue;
+                }
+                Err(e) => {
+                    metrics::record_plugin_k8s_resource("ServiceAccount", "error");
+                    (
+                        codes::K8S_APPLY_FAILED,
+                        format!("failed to create or patch ServiceAccount {name}: {e}"),
+                    )
+                }
+            }
         };
-        metrics::record_plugin_k8s_resource("ServiceAccount", "error");
-        metrics::record_plugin_error(&account.plugin, "k8s_apply_failed");
-        let mut event = host_event(
-            EventSeverity::Error,
-            codes::K8S_APPLY_FAILED,
-            format!("failed to create or patch ServiceAccount {name}: {e}"),
-            &account.scrubber,
-        );
+        metrics::record_plugin_error(&account.plugin, codes::metric_label(code));
+        let mut event = host_event(EventSeverity::Error, code, message, &account.scrubber);
         event.object = Some(plugin_events::sanitize_object_ref(
             &KubernetesObjectRef {
                 api_version: "v1".into(),
@@ -1170,11 +1201,25 @@ pub async fn apply_provision_objects<T>(
     failures
 }
 
+/// The message for a plugin that tried to change `namespace`'s `default`
+/// ServiceAccount, through a request or a raw object.
+fn refused_default_service_account(namespace: &str) -> String {
+    format!(
+        "refused ServiceAccount default in namespace {namespace}: plugins can't change a \
+         namespace's default ServiceAccount, which every pod that doesn't name a \
+         ServiceAccount runs as. Ask for a ServiceAccount of the plugin's own."
+    )
+}
+
 /// Apply a list of Kubernetes resources collected from plugins via server-side
 /// apply. Called after the deployment is committed; failures never fail the
 /// request. Each failure (a CRD that isn't installed, a rejected object) is
 /// returned as a `plugin.k8s_apply_failed` event against the plugin that
 /// asked for the object, and logged.
+///
+/// A `v1` ServiceAccount named `default` is refused in any namespace, as a
+/// `plugin.policy_rejected` error event, for the reason
+/// [`apply_plugin_service_accounts`] refuses one.
 pub async fn apply_kubernetes_resources(
     resources: &[PluginK8sResource],
     kube_client: &kube::Client,
@@ -1195,38 +1240,50 @@ pub async fn apply_kubernetes_resources(
             field("/kind"),
             field("/metadata/name"),
         );
-        match apply_one_resource(manifest, kube_client).await {
-            Ok(()) => metrics::record_plugin_k8s_resource(&kind, "ok"),
-            Err(e) => {
-                metrics::record_plugin_k8s_resource(&kind, "error");
-                metrics::record_plugin_error(&resource.plugin, "k8s_apply_failed");
-                let mut event = host_event(
-                    EventSeverity::Error,
-                    codes::K8S_APPLY_FAILED,
-                    format!("failed to apply {kind} {name}: {e:#}"),
-                    &resource.scrubber,
-                );
-                event.object = Some(plugin_events::sanitize_object_ref(
-                    &KubernetesObjectRef {
-                        api_version,
-                        kind,
-                        name,
-                    },
-                    &resource.scrubber,
-                ));
-                telemetry.log_events(
-                    &resource.plugin,
-                    resource.export.as_str(),
-                    std::slice::from_ref(&event),
-                );
-                failures.push(PluginEventReport {
-                    plugin: resource.plugin.clone(),
-                    export: resource.export.as_str().to_string(),
-                    event,
-                    trace_id: resource.trace_id.clone(),
-                });
+        let is_default_service_account = api_version == "v1"
+            && kind == "ServiceAccount"
+            && name == crate::handlers::serviceaccounts::DEFAULT_SERVICE_ACCOUNT;
+        let (code, message) = if is_default_service_account {
+            (
+                codes::POLICY_REJECTED,
+                refused_default_service_account(&field("/metadata/namespace")),
+            )
+        } else {
+            match apply_one_resource(manifest, kube_client).await {
+                Ok(()) => {
+                    metrics::record_plugin_k8s_resource(&kind, "ok");
+                    continue;
+                }
+                Err(e) => {
+                    metrics::record_plugin_k8s_resource(&kind, "error");
+                    (
+                        codes::K8S_APPLY_FAILED,
+                        format!("failed to apply {kind} {name}: {e:#}"),
+                    )
+                }
             }
-        }
+        };
+        metrics::record_plugin_error(&resource.plugin, codes::metric_label(code));
+        let mut event = host_event(EventSeverity::Error, code, message, &resource.scrubber);
+        event.object = Some(plugin_events::sanitize_object_ref(
+            &KubernetesObjectRef {
+                api_version,
+                kind,
+                name,
+            },
+            &resource.scrubber,
+        ));
+        telemetry.log_events(
+            &resource.plugin,
+            resource.export.as_str(),
+            std::slice::from_ref(&event),
+        );
+        failures.push(PluginEventReport {
+            plugin: resource.plugin.clone(),
+            export: resource.export.as_str().to_string(),
+            event,
+            trace_id: resource.trace_id.clone(),
+        });
     }
     failures
 }
@@ -1573,6 +1630,10 @@ impl<T> CallOutcome<T> {
 /// A plugin result type the funnel can parse, with its legacy plain-string
 /// notices.
 pub trait PluginOutput: serde::de::DeserializeOwned + Default {
+    /// Whether the output has `skills` ([`PluginMetadata`]), which
+    /// [`parse_output`] reads one entry at a time.
+    const HAS_SKILLS: bool = false;
+
     fn legacy(&self) -> LegacyNotices<'_> {
         LegacyNotices::default()
     }
@@ -1608,7 +1669,9 @@ impl PluginOutput for ResourceDeprovisionResult {
     }
 }
 
-impl PluginOutput for PluginMetadata {}
+impl PluginOutput for PluginMetadata {
+    const HAS_SKILLS: bool = true;
+}
 
 /// Open the span for one plugin call. Span names must be literals, hence
 /// one arm per export.
@@ -1895,16 +1958,25 @@ struct ParsedOutput<T> {
     events: Vec<PluginEvent>,
     /// One message per event that didn't parse, with its path.
     bad_events: Vec<String>,
+    /// One message per `skills` entry that didn't parse, with its path.
+    bad_skills: Vec<String>,
 }
 
-/// Parse a plugin's JSON output. `events` are read one by one, so a single
-/// malformed event costs only itself; any other problem fails the whole
-/// output with the serde path of the offending field.
-fn parse_output<T: serde::de::DeserializeOwned>(raw: &str) -> Result<ParsedOutput<T>, String> {
+/// Parse a plugin's JSON output. `events`, and a metadata's `skills`, are
+/// read one by one, so a single malformed entry costs only itself; any other
+/// problem fails the whole output with the serde path of the offending field.
+fn parse_output<T: PluginOutput>(raw: &str) -> Result<ParsedOutput<T>, String> {
     let mut value: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("not valid JSON ({e})"))?;
     let mut events = Vec::new();
     let mut bad_events = Vec::new();
+    let mut bad_skills = Vec::new();
+    if T::HAS_SKILLS {
+        if let Some(obj) = value.as_object_mut() {
+            let kept = keep_parsable_skills(obj.remove("skills"), &mut bad_skills);
+            obj.insert("skills".to_string(), serde_json::Value::Array(kept));
+        }
+    }
     if let Some(obj) = value.as_object_mut() {
         match obj.remove("events") {
             None | Some(serde_json::Value::Null) => {}
@@ -1945,7 +2017,50 @@ fn parse_output<T: serde::de::DeserializeOwned>(raw: &str) -> Result<ParsedOutpu
         result,
         events,
         bad_events,
+        bad_skills,
     })
+}
+
+/// The entries of a metadata's `skills` that parse as a [`PluginSkill`], at
+/// most `mcp_skills::MAX_PLUGIN_ENTRIES`; a message for each one that
+/// doesn't, so one malformed skill never costs the plugin its metadata.
+/// Whether a parsed skill can be served is checked when the plugin loads
+/// (`mcp_skills::check_plugin_skills`).
+fn keep_parsable_skills(
+    skills: Option<serde_json::Value>,
+    bad: &mut Vec<String>,
+) -> Vec<serde_json::Value> {
+    use crate::handlers::mcp_skills::MAX_PLUGIN_ENTRIES;
+    let items = match skills {
+        None | Some(serde_json::Value::Null) => return Vec::new(),
+        Some(serde_json::Value::Array(items)) => items,
+        Some(_) => {
+            bad.push("skills: expected an array".to_string());
+            return Vec::new();
+        }
+    };
+    let total = items.len();
+    let mut kept = Vec::new();
+    for (i, item) in items.into_iter().enumerate().take(MAX_PLUGIN_ENTRIES) {
+        match serde_path_to_error::deserialize::<_, PluginSkill>(&item) {
+            Ok(_) => kept.push(item),
+            Err(e) => {
+                let path = e.path().to_string();
+                let at = if path == "." {
+                    format!("skills[{i}]")
+                } else {
+                    format!("skills[{i}].{path}")
+                };
+                bad.push(format!("{at}: {}", e.inner()));
+            }
+        }
+    }
+    if total > MAX_PLUGIN_ENTRIES {
+        bad.push(format!(
+            "skills: {total} skills; only the first {MAX_PLUGIN_ENTRIES} are read"
+        ));
+    }
+    kept
 }
 
 /// Call one export of `plugin` through the funnel. `optional` exports
@@ -2014,6 +2129,14 @@ fn call_export<T: PluginOutput>(
                                 EventSeverity::Warning,
                                 codes::OUTPUT_INVALID,
                                 format!("ignored a malformed event: {bad}"),
+                                &scrubber,
+                            ));
+                        }
+                        for bad in parsed.bad_skills {
+                            host.push(host_event(
+                                EventSeverity::Warning,
+                                codes::OUTPUT_INVALID,
+                                format!("ignored a malformed skill: {bad}"),
                                 &scrubber,
                             ));
                         }

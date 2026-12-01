@@ -20,10 +20,11 @@
 //! - A 2026-07-28 notification is accepted and dropped: `202 Accepted`, no
 //!   body.
 //!
-//! MCP extensions ([`extensions`]) are declared in `server/discover` and
-//! offered every 2026-07-28 request the core methods don't serve. Like
-//! mcp-k8s, deckwatch serves them on 2026-07-28 only, so the 2025-11-25
-//! `initialize` result is unchanged.
+//! MCP extensions ([`extensions`]: the Skills extension, see
+//! `handlers::mcp_skills`) are declared in `server/discover` and offered
+//! every 2026-07-28 request the core methods don't serve, and every
+//! `resources/read`. Like mcp-k8s, deckwatch serves them on 2026-07-28 only,
+//! so the 2025-11-25 `initialize` result is unchanged.
 
 use axum::http::{HeaderMap, StatusCode};
 use mcp_k8s::mcp::extension::{ExtensionRequest, Extensions};
@@ -57,16 +58,25 @@ pub fn server_info() -> Implementation {
 }
 
 /// The core capabilities, as `initialize` has always declared them.
-/// `server/discover` adds the [`extensions`].
+/// `server/discover` adds `resources` and the [`extensions`]
+/// ([`discover_capabilities`]).
 pub fn capabilities() -> ServerCapabilities {
     ServerCapabilities::new()
         .with("tools", json!({}))
         .with("prompts", json!({}))
 }
 
-/// The MCP extensions deckwatch serves on 2026-07-28: none yet.
-pub fn extensions() -> Extensions {
-    Extensions::new()
+/// The capabilities `server/discover` declares: the core ones, `resources`
+/// (the Skills extension serves its files as resources), and `extensions`.
+pub fn discover_capabilities(extensions: &Extensions) -> ServerCapabilities {
+    extensions.declare(capabilities().with("resources", json!({})))
+}
+
+/// The MCP extensions deckwatch serves on 2026-07-28: the Skills extension,
+/// with the built-in skills and the skills of the plugins loaded now.
+pub async fn extensions(state: &AppState) -> Extensions {
+    let plugins = state.plugins.read().await;
+    Extensions::new().with_shared(super::mcp_skills::registry(&plugins))
 }
 
 /// How a message is served.
@@ -195,12 +205,30 @@ pub async fn serve(
         "tools/call" => tools_call(state, request, ctx).await,
         "prompts/list" => outcome(mcp::handle_prompts_list(request), Some(STATIC_CACHE)),
         "prompts/get" => outcome(mcp::handle_prompts_get(request), None),
+        // The extensions' resources (the skills' SKILL.md files): they change
+        // with the plugins loaded.
+        "resources/list" => Ok(MethodResult::cacheable(
+            json!({ "resources": extensions.resources() }),
+            SETTINGS_CACHE,
+        )),
+        "resources/templates/list" => Ok(MethodResult::cacheable(
+            json!({ "resourceTemplates": [] }),
+            STATIC_CACHE,
+        )),
         // Everything else, including what 2026-07-28 removed (initialize,
-        // ping, logging/setLevel, resources/subscribe).
-        _ => extensions
+        // ping, logging/setLevel, resources/subscribe). A resource no
+        // extension serves isn't found.
+        _ => match extensions
             .handle(ExtensionRequest::new(method, &request.params, Some(meta)))
             .await
-            .unwrap_or_else(|| Err(JsonRpcError::method_not_found(method))),
+        {
+            Some(outcome) => outcome,
+            None if method == "resources/read" => Err(match request.params["uri"].as_str() {
+                Some(uri) => JsonRpcError::resource_not_found(uri),
+                None => JsonRpcError::invalid_params("'uri' must be a string"),
+            }),
+            None => Err(JsonRpcError::method_not_found(method)),
+        },
     };
     match outcome {
         Ok(mut result) => {
@@ -221,7 +249,7 @@ pub async fn serve(
 /// with the extensions declared, the same instructions as `initialize`, and
 /// deckwatch's identity.
 async fn discover(state: &AppState, extensions: &Extensions) -> Value {
-    let capabilities = extensions.declare(capabilities());
+    let capabilities = discover_capabilities(extensions);
     let mut result = DiscoverResult::new(server_info(), &capabilities).cache(SETTINGS_CACHE);
     if let Some(instructions) = mcp::server_instructions(state).await {
         result = result.instructions(instructions);

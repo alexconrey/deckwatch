@@ -22,7 +22,6 @@
 use std::collections::HashMap;
 
 use deckwatch_plugin_sdk as sdk;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -42,12 +41,13 @@ fn written<T: Serialize>(value: &T) -> String {
 
 /// What the call funnel reads from a plugin's raw output: the result and the
 /// events, written back as JSON values so the defaults filled in show.
-fn read<T: DeserializeOwned + Serialize>(raw: &str) -> (Value, Value) {
+fn read<T: PluginOutput + Serialize>(raw: &str) -> (Value, Value) {
     let parsed = match parse_output::<T>(raw) {
         Ok(parsed) => parsed,
         Err(e) => panic!("{raw}: {e}"),
     };
     assert!(parsed.bad_events.is_empty(), "{:?}", parsed.bad_events);
+    assert!(parsed.bad_skills.is_empty(), "{:?}", parsed.bad_skills);
     (
         serde_json::to_value(parsed.result).unwrap(),
         serde_json::to_value(parsed.events).unwrap(),
@@ -55,7 +55,7 @@ fn read<T: DeserializeOwned + Serialize>(raw: &str) -> (Value, Value) {
 }
 
 /// The message the call funnel reports for output it can't read.
-fn refused<T: DeserializeOwned>(raw: &str) -> String {
+fn refused<T: PluginOutput>(raw: &str) -> String {
     match parse_output::<T>(raw) {
         Ok(_) => panic!("{raw} was accepted"),
         Err(e) => e,
@@ -491,6 +491,126 @@ fn a_malformed_event_is_still_dropped_on_its_own() {
         parsed.bad_events,
         ["events[1].message: invalid type: integer `42`, expected a string"]
     );
+}
+
+/// The exact JSON deckwatch-plugin-sdk pins for metadata with a skill
+/// (`tests/wire_compat.rs`, `metadata_with_skills_json`, SDK v0.10.2):
+/// deckwatch reads it as the SDK writes it, keeps the skill when the plugin
+/// loads, and serves it with the digests of the bytes the plugin sent.
+#[test]
+fn metadata_with_skills_reads_as_the_sdk_pins_it() {
+    const SKILL_MD: &str = "---\nname: vault-opt-in\ndescription: Opt in to Vault.\n---\n# Steps\n";
+    let expected = json!({
+        "name": "vault",
+        "version": "",
+        "description": "",
+        "provides": [],
+        "depends_on": [],
+        "optional_depends_on": [],
+        "config_schema": [],
+        "resources": [],
+        "mcp_tuning_fields": [],
+        "skills": [{
+            "name": "vault-opt-in",
+            "files": [
+                {"path": "SKILL.md", "content": SKILL_MD},
+                {"path": "references/annotations.md", "content": "# Annotations\n"}
+            ]
+        }]
+    });
+    let (meta, _) = read::<PluginMetadata>(&expected.to_string());
+    assert_eq!(meta, expected);
+
+    let metadata: PluginMetadata = serde_json::from_value(meta).unwrap();
+    let (kept, events) = crate::handlers::mcp_skills::check_plugin_skills(
+        &metadata.name,
+        metadata.skills.clone(),
+        &SecretScrubber::default(),
+    );
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(kept, metadata.skills);
+
+    let mut plugin = crate::plugin_fixture::FixturePlugin::new().loaded("vault");
+    plugin.metadata = metadata;
+    let registry = crate::handlers::mcp_skills::compose(&[plugin]);
+    let entry = registry.get("vault-opt-in").expect("served").entry();
+    assert_eq!(
+        entry["resources"],
+        json!([
+            {"uri": "skill://vault-opt-in/SKILL.md",
+             "digest": format!("sha256:{}", sha256_hex(SKILL_MD.as_bytes())),
+             "size": SKILL_MD.len()},
+            {"uri": "skill://vault-opt-in/references/annotations.md",
+             "digest": format!("sha256:{}", sha256_hex(b"# Annotations\n")),
+             "size": 14},
+        ])
+    );
+}
+
+/// `skills` are read one by one, like `events`: a malformed entry costs only
+/// itself, never the rest of `metadata()` (the config schema, resources).
+#[test]
+fn a_malformed_skill_costs_only_itself() {
+    let parsed = match parse_output::<PluginMetadata>(
+        r#"{"name":"vault",
+            "config_schema":[{"key":"VAULT_ADDR","label":"Address","field_type":"string"}],
+            "skills":[
+                {"name":"vault-a","files":[{"path":"SKILL.md","content":"x"}]},
+                {"name":42},
+                "not a skill",
+                {"name":"vault-b","files":[{"path":"SKILL.md","content":7}]},
+                {}
+            ]}"#,
+    ) {
+        Ok(parsed) => parsed,
+        Err(e) => panic!("{e}"),
+    };
+    assert_eq!(parsed.result.config_schema.len(), 1);
+    let names: Vec<&str> = parsed
+        .result
+        .skills
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    // An empty entry parses (every key has a default); the load-time check
+    // refuses it.
+    assert_eq!(names, ["vault-a", ""]);
+    assert_eq!(
+        parsed.bad_skills,
+        [
+            "skills[1].name: invalid type: integer `42`, expected a string",
+            "skills[2]: invalid type: string \"not a skill\", expected struct PluginSkill",
+            "skills[3].files[0].content: invalid type: integer `7`, expected a string",
+        ]
+    );
+
+    // Not an array: no skills, and the rest still loads.
+    let parsed = parse_output::<PluginMetadata>(r#"{"name":"vault","skills":"all of them"}"#)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(parsed.result.name, "vault");
+    assert!(parsed.result.skills.is_empty());
+    assert_eq!(parsed.bad_skills, ["skills: expected an array"]);
+
+    // At most MAX_PLUGIN_ENTRIES are read.
+    let max = crate::handlers::mcp_skills::MAX_PLUGIN_ENTRIES;
+    let many: Vec<Value> = (0..max + 5)
+        .map(|i| json!({"name": format!("vault-{i}")}))
+        .collect();
+    let raw = json!({"name": "vault", "skills": many}).to_string();
+    let parsed = parse_output::<PluginMetadata>(&raw).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(parsed.result.skills.len(), max);
+    assert_eq!(
+        parsed.bad_skills,
+        [format!(
+            "skills: {} skills; only the first {max} are read",
+            max + 5
+        )]
+    );
+
+    // Only metadata has skills: other outputs ignore the key, as before.
+    let parsed = parse_output::<PluginResult>(r#"{"skills":[{"name":42}]}"#)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(parsed.bad_skills.is_empty());
 }
 
 // ── Output deckwatch refused ─────────────────────────────────────────────────
