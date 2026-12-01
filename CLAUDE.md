@@ -69,6 +69,7 @@ src/                              # Rust backend (library + thin binary)
     logs.rs                       # Log streaming (SSE) + bulk history
     mcp.rs                        # MCP server (JSON-RPC 2.0, 34 deckwatch tools + mcp-k8s)
     mcp_revision.rs               # MCP protocol revisions: 2026-07-28 next to 2025-11-25
+    mcp_deployments.rs            # MCP create/update_deployment with the plugin step
     mcp_guardrails.rs             # mcp_tuning.guardrails → mcp-k8s ActionPermissions
     monitoring.rs                 # PodMonitor CRD management
     diagnostics.rs                # AI diagnostic job creation
@@ -388,9 +389,15 @@ pods, services, ingresses, secrets, configmaps, RBAC, CRDs, etc.):
   `deprovision_resource`, `refresh_resource`
 
 `submit_agent_feedback` is listed only when agent feedback is enabled in
-settings. Deckwatch also replaces the upstream `update_deployment`,
-`apply_manifest` and `exec_pod` with its own implementations. Every call,
-deckwatch's or mcp-k8s's, is audit-logged at the MCP choke point.
+settings. Deckwatch also serves four mcp-k8s tools itself:
+
+- `create_deployment` and `update_deployment` run mcp-k8s's own tool. With any
+  plugin loaded, that tool's write is held back and deckwatch writes once with
+  the plugins' changes (`src/handlers/mcp_deployments.rs`).
+  `update_deployment` also takes `service_account`.
+- `apply_manifest` and `exec_pod` are deckwatch's own implementations.
+
+Every call, deckwatch's or mcp-k8s's, is audit-logged at the MCP choke point.
 
 The mcp-k8s permissions (workload policy, `apply_manifest`, Secret values,
 privileged CSRs, secure defaults) come from the `mcp_tuning.guardrails`
@@ -414,19 +421,40 @@ plugins.
   limited to each plugin's `allowed_hosts`. Every call has a time limit,
   `DECKWATCH_PLUGIN_CALL_TIMEOUT` (60 s by default, 1 to 3600); extism stops a
   call that runs past it, and the call fails with `plugin.timeout`.
-- **Per deployment:** every loaded plugin's `apply()` runs when a deployment is
-  created or updated through the REST API (`POST`/`PUT` handlers in
-  `src/handlers/deployments.rs`; MCP `create_deployment` does not run them).
-  Each plugin decides whether to act, usually based on deployment annotations
-  that it defines.
+- **Per deployment:** every loaded plugin's `apply()` runs when a Deployment is
+  written through any of these:
+  - the REST API (`POST`/`PUT` in `src/handlers/deployments.rs`);
+  - MCP `create_deployment` or `update_deployment`;
+  - an application's starter Deployment (`create_application`, REST and MCP).
+
+  All of them go through `deployments::run_plugins()`, so the Deployment is
+  written once, with the plugins' changes. These writes skip plugins until
+  #283's mutating admission webhook:
+  - the YAML editor, kubectl and GitOps, and image updates after a build;
+  - MCP `apply_manifest`;
+  - clone and promote;
+  - single-field actions: scale, restart, rollback, probes, containers, and
+    MCP `update_deployment_labels`/`_annotations`/`_affinity`.
+
+  "Which writes run plugins" in `docs/PLUGINS.md` keeps that list. Each plugin
+  decides whether to act, usually from annotations it defines on the
+  Deployment itself (`metadata.annotations`, not the pod template's).
 - **Per application:** plugins that declare resources are provisioned from the
   application's Infrastructure tab or with MCP `provision_resource`.
   `reconcile_application_plugins()` in `src/watcher.rs` then server-side-applies
   their env vars and sidecars to every Deployment and CronJob labelled
   `deckwatch.io/application=<app>`, every 10 s. Associations (`associate_plugin`,
   Plugins tab) are stored, but neither path reads them.
-- Plugin output can include Kubernetes objects of any kind. Deckwatch
-  server-side-applies them with its own credentials.
+- **Kubernetes objects.** Plugin output can include objects of any kind.
+  Deckwatch server-side-applies them with its own credentials. There is no
+  policy gate yet (#308); the one refusal is a `default` ServiceAccount, in any
+  namespace.
+- **ServiceAccounts.** A plugin can ask for them: `wants_service_account` from
+  `apply()`, or `wants_service_accounts` from `provision()`.
+  - Deckwatch creates them in the application's namespace, before the objects
+    (`apply_plugin_service_accounts` in `src/plugins.rs`).
+  - It refuses the namespace's `default` here too: every pod that names no
+    ServiceAccount runs as it.
 - **Wire types** (`PluginContext`, `PluginResult`, `PluginMetadata`, the
   provision and deprovision requests and results, `PluginEvent`,
   `SidecarSpec`, ...) are deckwatch-plugin-sdk's, a git dependency pinned by
@@ -438,7 +466,9 @@ plugins.
   `#[non_exhaustive]`, so a `match` on one needs a `_` arm.
 
 Key files: `src/plugins.rs` (fetch, execute, merge), `src/handlers/plugins.rs`
-(`/api/plugins`), `src/handlers/applications.rs` (associations),
+(`/api/plugins`), `src/handlers/deployments.rs` (`run_plugins`, the plugin step
+of Deployment writes), `src/handlers/mcp_deployments.rs` (MCP Deployment
+writes), `src/handlers/applications.rs` (associations),
 `src/handlers/application_resources.rs` (provisioning), `src/watcher.rs`
 (reconciler), `PluginConfig` in `src/handlers/settings.rs`. Guide:
 `docs/PLUGINS.md`.
