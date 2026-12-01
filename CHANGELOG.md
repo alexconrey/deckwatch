@@ -19,6 +19,22 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **The bundled Grafana dashboards need deckwatch's OTLP metrics export.**
+  The MCP dashboard and the overview's AI / MCP row now read
+  `mcp_server_operation_duration_seconds`, the histogram deckwatch exports
+  over OTLP, instead of Prometheus `/metrics` counters (see Changed). Send
+  deckwatch's metrics to Prometheus's OTLP receiver: run Prometheus 3 with
+  `--web.enable-otlp-receiver`, keep its default
+  `UnderscoreEscapingWithSuffixes` translation, set **Settings →
+  Observability → OTLP metrics endpoint** (or
+  `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`) to
+  `http://<prometheus>:9090/api/v1/otlp/v1/metrics` and restart deckwatch.
+  Then import the dashboards from `dashboards/` again. If deckwatch's job
+  isn't `deckwatch` (you set `service.namespace` or another service name),
+  pick it in their new **Job (OTLP)** variable. With more than one replica,
+  give each pod its own `service.instance.id`, for example
+  `telemetry.otlp.resourceAttributes` `service.instance.id: $(POD_NAME)`. See
+  [docs/MCP.md](docs/MCP.md#metrics-in-grafana). (#PRNUM, #398)
 - **Compiled plugins are cached only if `DECKWATCH_CACHE_DIR` is set.**
   extism used to cache them in wasmtime's default directory under `$HOME`
   (`$HOME/.cache/wasmtime`, or `$XDG_CACHE_HOME/wasmtime`), and when it
@@ -39,6 +55,17 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Added
 
+- **"Open in Grafana" on the MCP activity page**, through two new settings in
+  **Settings → Observability**: `observability.grafana_url`, the base URL of
+  the Grafana with deckwatch's dashboards, and
+  `observability.grafana_mcp_dashboard_uid`, empty for `deckwatch-mcp`, the
+  bundled MCP dashboard's uid. The page links to `<grafana_url>/d/<uid>` over
+  the window it shows (`from=now-24h&to=now`), and without a Grafana URL says
+  where to set one. The URL is checked like the OTLP endpoints (`http://` or
+  `https://`, no credentials, query or fragment) and the uid like Grafana
+  checks one. Both apply as soon as they are saved, and every change is
+  audit-logged. `/settings?section=observability` opens that section. See
+  [docs/MCP.md](docs/MCP.md#mcp-activity-page). (#PRNUM)
 - **OTLP endpoints for deckwatch's own telemetry in Settings →
   Observability:** `observability.otlp_endpoint`, an OpenTelemetry
   Collector's OTLP/HTTP base URL for traces and logs, and
@@ -69,6 +96,28 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Changed
 
+- **The bundled dashboards read MCP tool calls from the OTLP histogram.**
+  `deckwatch-mcp.json` and the AI / MCP row of `deckwatch-overview.json` use
+  `mcp_server_operation_duration_seconds_{count,bucket}` with the
+  `gen_ai_tool_name`, `mcp_method_name`, `error_type`, `mcp_k8s_action` and
+  `mcp_k8s_decision` labels. They no longer read mcp-k8s's Prometheus metrics
+  (`mcp_k8s_tool_calls_total`, `mcp_k8s_tool_call_duration_seconds`,
+  `mcp_requests_total`), which mcp-k8s 0.7 deprecated and 0.8 removes, or
+  deckwatch's own `/metrics` MCP counters.
+  - One series covers deckwatch's own tools and the mcp-k8s tools, so the
+    panels that split calls into deckwatch and k8s now split them by action:
+    reads, and writes, deletes and execs.
+  - A **Job (OTLP)** variable, `deckwatch` by default, filters every MCP
+    panel, so a standalone mcp-k8s writing to the same Prometheus stays out.
+  - The denied panels count `mcp_k8s_decision="denied"`. They always showed
+    0.
+  - Rates use `$__rate_interval` with a one-minute minimum step (deckwatch
+    exports every 60 s by default), latency is `histogram_quantile` over the
+    buckets, and the tables and the pie chart count calls in the dashboard's
+    time range.
+
+  The dashboards' uids are unchanged, and the Helm chart doesn't change.
+  (#PRNUM, #398)
 - **The OpenTelemetry Collector plugin is retired.** deckwatch-plugin-otel's
   repository is going away, so remove the plugin under **Settings → Plugins**
   if you installed it. [docs/TRACING.md](docs/TRACING.md) no longer describes
@@ -78,8 +127,27 @@ Changes merged since the last release are listed under `[Unreleased]`.
   endpoints can now also be set in **Settings → Observability** (see Added).
   (#396)
 
+### Removed
+
+- **The MCP activity page's charts and `GET /api/prometheus/mcp_activity`.**
+  The page no longer shows tool calls per minute, failed or denied calls,
+  p95 duration, `apply_manifest` calls, its figures row or calls by tool,
+  and the endpoint that queried Prometheus for them is gone. Those figures
+  are on the Grafana dashboards (see Changed), which the page links to (see
+  Added). The page keeps its audit trail of changes and denials, which comes
+  from deckwatch's database and needs no Prometheus. `GET
+  /api/prometheus/query_range`, behind the per-workload resource charts, is
+  unchanged. (#PRNUM, #398)
+
 ### Fixed
 
+- **The overview dashboard counts managed deployments, ingresses and GitOps
+  watchers once, however many replicas run.** Every replica exports these
+  gauges with the same value, and the panels added them up. They now take one
+  copy (`max`) before adding up namespaces, and the infrastructure
+  dashboard's loaded-plugins stat does the same. Active SSE connections,
+  which are each replica's own, are now added up across replicas. (#PRNUM,
+  #397)
 - **Plugin calls no longer stall the server, so the pod stops restarting.**
   Plugins ran on the async runtime's worker threads, and a container CPU
   limit under 2 cores leaves the runtime a single worker. While a plugin ran
@@ -108,6 +176,18 @@ Changes merged since the last release are listed under `[Unreleased]`.
   5 minutes. See [README.md](README.md#helm-chart-probes). (#391)
 - The API docs (`/api/docs`) and `/api/openapi.yaml` report the running
   deckwatch version. The spec said 0.2.1 since that release. (#384)
+
+### Internal and CI
+
+- `tests/deprecated_mcp_metrics.rs` fails if mcp-k8s's deprecated metric names
+  appear in `src/`, `frontend/src/` or `dashboards/`. The dashboard tests
+  check that the MCP queries filter on the job variable and never mix in
+  deckwatch's `/metrics` MCP series, that ranges are `$__rate_interval` (or
+  `$__range` in instant queries), that denied panels filter on
+  `mcp_k8s_decision="denied"`, and that cluster-wide gauges are taken with
+  `max`. An MCP test checks, through the real `/mcp` handler, that every tool
+  call is one `tools/call` observation of the duration histogram with its
+  tool, action, error type and decision. (#PRNUM)
 
 ## [0.7.0] - 2026-11-25
 
