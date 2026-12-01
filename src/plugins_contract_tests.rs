@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 
+use deckwatch_plugin_sdk as sdk;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -546,6 +547,13 @@ fn output_deckwatch_refused_is_still_refused() {
         refused::<PluginResult>(r#"{"kubernetes_resources":{}}"#),
         "kubernetes_resources: invalid type: map, expected a sequence"
     );
+    // The one difference from deckwatch's copies: the message names the type
+    // serde expected, and these three are the SDK's now (`EnvVarSourceSpec`,
+    // `SecretKeyRefSpec` and `ConfigMapKeyRefSpec` before).
+    assert_eq!(
+        refused::<PluginResult>(r#"{"env_vars":[{"name":"A","value_from":"x"}]}"#),
+        "env_vars[0].value_from: invalid type: string \"x\", expected struct EnvVarSource"
+    );
     assert_eq!(
         refused::<PluginResult>(r#""done""#),
         "invalid type: string \"done\", expected struct PluginResult"
@@ -676,8 +684,8 @@ fn stored_sidecars_are_unchanged() {
             EnvVarSpec {
                 name: "PASSWORD".to_string(),
                 value: String::new(),
-                value_from: Some(EnvVarSourceSpec {
-                    secret_key_ref: Some(SecretKeyRefSpec {
+                value_from: Some(sdk::EnvVarSource {
+                    secret_key_ref: Some(sdk::SecretKeyRef {
                         name: "redis".to_string(),
                         key: "password".to_string(),
                     }),
@@ -687,9 +695,9 @@ fn stored_sidecars_are_unchanged() {
             EnvVarSpec {
                 name: "CONF".to_string(),
                 value: String::new(),
-                value_from: Some(EnvVarSourceSpec {
+                value_from: Some(sdk::EnvVarSource {
                     secret_key_ref: None,
-                    config_map_key_ref: Some(ConfigMapKeyRefSpec {
+                    config_map_key_ref: Some(sdk::ConfigMapKeyRef {
                         name: "redis".to_string(),
                         key: "conf".to_string(),
                     }),
@@ -1055,4 +1063,27 @@ fn plugin_output_types_have_the_same_fields() {
         written(&ResourceDeprovisionResult::default()),
         r#"{"errors":[],"message":""}"#
     );
+}
+
+// ── Settings ─────────────────────────────────────────────────────────────────
+
+/// A `key_value` setting is checked with the SDK's `parse_key_value_field`,
+/// which plugins read it with, and the errors are the ones deckwatch's own
+/// check returned.
+#[test]
+fn key_value_settings_are_checked_as_before() {
+    for ok in ["", "  ", "{}", r#"{"Team":"platform","CostCenter":"1234"}"#] {
+        assert_eq!(validate_key_value_field(ok), Ok(()), "{ok:?}");
+    }
+    assert_eq!(
+        validate_key_value_field(r#"["Team"]"#),
+        Err("expected a JSON object of string keys to string values".to_string())
+    );
+    // The first non-string value in key order.
+    assert_eq!(
+        validate_key_value_field(r#"{"Team":"platform","b":1,"a":{"x":"y"}}"#),
+        Err(r#"value for "a" must be a string, got {"x":"y"}"#.to_string())
+    );
+    let err = validate_key_value_field("Team=platform").unwrap_err();
+    assert!(err.starts_with("not a JSON object: "), "{err}");
 }
