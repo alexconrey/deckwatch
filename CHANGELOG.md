@@ -24,7 +24,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   first container's CPU and memory requests and limits whenever the request
   left out both `resource_requests` and `resource_limits` (see Fixed). A
   client that cleared them that way must now send both as `{}`; the web UI's
-  edit form does when every resource field is empty.
+  edit form does when every resource field is empty. (#441)
 - **The MCP server instructions start with deckwatch's rules and pointers
   to the new skills; your global MCP Tuning guidance now follows them.** It
   used to come first. Clients may keep only the start of the instructions
@@ -215,7 +215,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `observability.deckwatch.io/otel-env`) are refused with 400, naming them,
   and MCP `create_deployment` refuses them in its `annotations` too. Plugins'
   opt-in keys aren't refused, under `deckwatch.io/` or `<plugin>.deckwatch.io/`
-  either. See [docs/PLUGINS.md](docs/PLUGINS.md#opt-in-annotations).
+  either. See [docs/PLUGINS.md](docs/PLUGINS.md#opt-in-annotations). (#441)
 - **Agent Skills over MCP.** 2026-07-28 clients now get step-by-step
   skills through the MCP Skills extension (`io.modelcontextprotocol/skills`):
   `deploy-app` (an application, its Deployment, a Service or Ingress, GitOps
@@ -434,6 +434,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   save that didn't include them, as these two editors' don't, removed them,
   and the pods restarted without them. Now an update replaces the resources
   only when it gives `resource_requests` or `resource_limits`, as with ports.
+  (#441)
 - **MCP `create_deployment`, `update_deployment` and `create_application`
   now run plugins, as the web UI and REST API do.** No MCP write ran them, so
   a Deployment an agent created or updated got no plugin env vars, sidecars,
