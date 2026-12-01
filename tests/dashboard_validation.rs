@@ -178,3 +178,165 @@ fn all_dashboards_cross_link_via_tag() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// MCP panels on the OTLP histogram, gauges counted once
+// ---------------------------------------------------------------------------
+
+const DASHBOARDS: [&str; 3] = [
+    "deckwatch-overview.json",
+    "deckwatch-mcp.json",
+    "deckwatch-infrastructure.json",
+];
+
+/// mcp-k8s's `mcp.server.operation.duration`, through Prometheus's OTLP
+/// receiver (`UnderscoreEscapingWithSuffixes`).
+const OTLP_HISTOGRAM: &str = "mcp_server_operation_duration_seconds";
+
+/// Every query target of `name`, with its panel's title.
+fn targets(name: &str) -> Vec<(String, serde_json::Value)> {
+    fn walk(panels: &[serde_json::Value], out: &mut Vec<(String, serde_json::Value)>) {
+        for panel in panels {
+            let title = panel["title"].as_str().unwrap_or("untitled").to_string();
+            for target in panel["targets"].as_array().into_iter().flatten() {
+                out.push((title.clone(), target.clone()));
+            }
+            if let Some(nested) = panel["panels"].as_array() {
+                walk(nested, out);
+            }
+        }
+    }
+    let dash = load_dashboard(name);
+    let mut out = Vec::new();
+    walk(dash["panels"].as_array().unwrap(), &mut out);
+    out
+}
+
+fn expr(target: &serde_json::Value) -> &str {
+    target["expr"].as_str().unwrap_or_default()
+}
+
+#[test]
+fn mcp_panels_read_the_otlp_histogram_of_deckwatchs_job() {
+    for name in ["deckwatch-mcp.json", "deckwatch-overview.json"] {
+        let dash = load_dashboard(name);
+        let job = dash["templating"]["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "job")
+            .unwrap_or_else(|| panic!("{name}: no job variable"));
+        assert_eq!(
+            job["query"]["query"],
+            format!("label_values({OTLP_HISTOGRAM}_count, job)"),
+            "{name}"
+        );
+        assert_eq!(job["current"]["value"], "deckwatch", "{name}");
+        assert_eq!(
+            job["includeAll"], false,
+            "{name}: All would mix other jobs in"
+        );
+
+        let mut otlp = 0;
+        for (title, target) in targets(name) {
+            let e = expr(&target);
+            // deckwatch's own /metrics MCP series and the OTLP histogram
+            // count the same calls: never both.
+            assert!(!e.contains("deckwatch_mcp_"), "{name}: {title}: {e}");
+            if !e.contains(OTLP_HISTOGRAM) {
+                continue;
+            }
+            otlp += 1;
+            assert!(e.contains(r#"job=~"$job""#), "{name}: {title}: {e}");
+            // deckwatch exports every 60 s by default, and $__rate_interval
+            // is at least four min steps.
+            assert_eq!(target["interval"], "1m", "{name}: {title}");
+        }
+        assert!(otlp >= 4, "{name}: only {otlp} queries on {OTLP_HISTOGRAM}");
+    }
+    for (title, target) in targets("deckwatch-mcp.json") {
+        assert!(
+            expr(&target).contains(OTLP_HISTOGRAM),
+            "deckwatch-mcp.json: {title} doesn't read {OTLP_HISTOGRAM}"
+        );
+    }
+}
+
+#[test]
+fn rates_use_the_rate_interval_and_counts_the_time_range() {
+    for name in DASHBOARDS {
+        for (title, target) in targets(name) {
+            let e = expr(&target);
+            for range in e.split('[').skip(1).filter_map(|s| s.split(']').next()) {
+                match range {
+                    "$__rate_interval" => {}
+                    // increase() over the dashboard's time range, for the
+                    // tables and the pie chart.
+                    "$__range" => assert_eq!(
+                        target["instant"], true,
+                        "{name}: {title}: $__range in a range query"
+                    ),
+                    other => panic!("{name}: {title}: range [{other}] in {e}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn denied_panels_count_guardrail_denials() {
+    let mut denied_panels = 0;
+    for name in DASHBOARDS {
+        for (title, target) in targets(name) {
+            if title.contains("Denied") || title.contains("Denials") {
+                denied_panels += 1;
+                assert!(
+                    expr(&target).contains(r#"mcp_k8s_decision="denied""#),
+                    "{name}: {title}: {}",
+                    expr(&target)
+                );
+            }
+        }
+    }
+    assert_eq!(
+        denied_panels, 4,
+        "Denied Tool Calls, Denied Calls by Tool, Top Denied Tools, MCP Tool Denials/s"
+    );
+}
+
+/// Gauges every replica exports with the same value: aggregated with `max`
+/// (directly, or `max by (...)`), so N replicas don't count them N times.
+#[test]
+fn cluster_wide_gauges_are_counted_once() {
+    const GAUGES: [&str; 4] = [
+        "deckwatch_deployments_managed_total",
+        "deckwatch_ingresses_managed_total",
+        "deckwatch_gitops_watchers_total",
+        "deckwatch_plugins_loaded",
+    ];
+    let mut seen = 0;
+    for name in DASHBOARDS {
+        for (title, target) in targets(name) {
+            let e = expr(&target);
+            for gauge in GAUGES {
+                for (i, _) in e.match_indices(gauge) {
+                    seen += 1;
+                    let before = &e[..i];
+                    let wrapped = before.rfind("max").is_some_and(|m| {
+                        let rest = &before[m + 3..];
+                        rest == "("
+                            || rest
+                                .strip_prefix(" by (")
+                                .and_then(|r| r.strip_suffix(") ("))
+                                .is_some_and(|labels| !labels.contains(['(', ')']))
+                    });
+                    assert!(
+                        wrapped,
+                        "{name}: {title}: {gauge} isn't taken with max: {e}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(seen >= 8, "only {seen} gauge queries found");
+}
