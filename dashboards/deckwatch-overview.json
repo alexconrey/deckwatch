@@ -57,7 +57,7 @@
   "annotations": {
     "list": []
   },
-  "description": "Deckwatch Kubernetes deployment lifecycle manager \u2014 HTTP, GitOps, Kubernetes API, audit, and frontend (RUM) observability.",
+  "description": "Deckwatch Kubernetes deployment lifecycle manager \u2014 HTTP, GitOps, Kubernetes API, audit, frontend (RUM) and MCP observability. The AI / MCP row reads the histogram deckwatch exports over OTLP: pick deckwatch's job in the Job (OTLP) variable.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
