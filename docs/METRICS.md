@@ -125,6 +125,15 @@ unwanted.
 
 ## Grafana dashboard suggestions
 
+The repository's `dashboards/` directory has ready-made dashboards to import;
+see [MCP.md](MCP.md#metrics-in-grafana).
+
+Every replica exports `deckwatch_deployments_managed_total`,
+`deckwatch_ingresses_managed_total`, `deckwatch_gitops_watchers_total` and
+`deckwatch_plugins_loaded` with the same value, so take one copy with `max`
+(`sum(max by (namespace, status) (deckwatch_deployments_managed_total))`)
+rather than adding replicas up.
+
 Panels that pay for themselves early:
 
 - **Request rate & error rate** — `sum by (status) (rate(deckwatch_http_requests_total[5m]))`

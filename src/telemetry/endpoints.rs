@@ -15,6 +15,10 @@
 //! (`OTEL_EXPORTER_OTLP_[<SIGNAL>_]HEADERS`, usually credentials) are sent
 //! only to an endpoint from the environment: settings can be changed through
 //! the API, and that must not be a way to send those credentials elsewhere.
+//!
+//! The same settings block holds the MCP activity page's link to Grafana
+//! ([`validate_grafana_url`], [`validate_dashboard_uid`]), which only the UI
+//! reads.
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -25,11 +29,28 @@ use crate::outbound;
 /// The longest endpoint accepted in settings.
 pub const MAX_ENDPOINT_LEN: usize = 2048;
 
-/// Where deckwatch sends its own traces, log lines and metrics: the
-/// `observability` block of the settings document (Settings →
-/// Observability). Read when deckwatch starts, so a change applies at the
-/// next restart. An endpoint variable wins over these, per signal (see the
-/// module docs). Values are validated when saved ([`Self::validated`]) and
+/// The uid of the bundled MCP dashboard, `dashboards/deckwatch-mcp.json`:
+/// the MCP activity page links to it while `grafana_mcp_dashboard_uid` is
+/// empty.
+pub const DEFAULT_MCP_DASHBOARD_UID: &str = "deckwatch-mcp";
+
+/// The longest dashboard uid Grafana accepts.
+pub const MAX_DASHBOARD_UID_LEN: usize = 40;
+
+/// The name of `grafana_url` in the settings document.
+pub const GRAFANA_URL_SETTING: &str = "observability.grafana_url";
+
+/// The name of `grafana_mcp_dashboard_uid` in the settings document.
+pub const GRAFANA_MCP_DASHBOARD_UID_SETTING: &str = "observability.grafana_mcp_dashboard_uid";
+
+/// The `observability` block of the settings document (Settings →
+/// Observability): where deckwatch sends its own traces, log lines and
+/// metrics, and the Grafana that shows them.
+///
+/// The OTLP endpoints are read when deckwatch starts, so a change applies at
+/// the next restart, and an endpoint variable wins over them, per signal (see
+/// the module docs). The Grafana link applies at once: only the UI reads it.
+/// Values are validated when saved ([`Self::validated`]), and the endpoints
 /// again at startup.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservabilitySettings {
@@ -42,6 +63,15 @@ pub struct ObservabilitySettings {
     /// collector's `/v1/metrics`. Empty: not set.
     #[serde(default)]
     pub otlp_metrics_endpoint: String,
+    /// Base URL of the Grafana that shows deckwatch's dashboards, such as
+    /// `https://grafana.example.com`: the MCP activity page links to the MCP
+    /// dashboard there. Empty: no link.
+    #[serde(default)]
+    pub grafana_url: String,
+    /// The uid of the MCP dashboard in that Grafana. Empty: the bundled
+    /// dashboard's, [`DEFAULT_MCP_DASHBOARD_UID`].
+    #[serde(default)]
+    pub grafana_mcp_dashboard_uid: String,
 }
 
 /// The two endpoint fields of [`ObservabilitySettings`].
@@ -64,9 +94,11 @@ impl EndpointField {
 }
 
 impl ObservabilitySettings {
-    /// Neither endpoint is set.
+    /// Nothing is set.
     pub fn is_empty(&self) -> bool {
-        self.otlp_endpoint.trim().is_empty() && self.otlp_metrics_endpoint.trim().is_empty()
+        self.fields()
+            .iter()
+            .all(|(_, value, _)| value.trim().is_empty())
     }
 
     /// The stored value of `field`.
@@ -77,21 +109,52 @@ impl ObservabilitySettings {
         }
     }
 
-    /// Both endpoints validated ([`validate_endpoint`]) and normalized. Every
-    /// problem is reported, not just the first.
+    /// Every setting in the block: its name in the settings document, its
+    /// value, and whether deckwatch reads it only when it starts.
+    pub fn fields(&self) -> [(&'static str, &str, bool); 4] {
+        [
+            (EndpointField::Otlp.setting(), &self.otlp_endpoint, true),
+            (
+                EndpointField::OtlpMetrics.setting(),
+                &self.otlp_metrics_endpoint,
+                true,
+            ),
+            (GRAFANA_URL_SETTING, &self.grafana_url, false),
+            (
+                GRAFANA_MCP_DASHBOARD_UID_SETTING,
+                &self.grafana_mcp_dashboard_uid,
+                false,
+            ),
+        ]
+    }
+
+    /// Every setting validated and normalized ([`validate_endpoint`],
+    /// [`validate_grafana_url`], [`validate_dashboard_uid`]). Every problem
+    /// is reported, not just the first.
     pub fn validated(&self) -> Result<ObservabilitySettings, String> {
         let otlp = validate_endpoint(EndpointField::Otlp, &self.otlp_endpoint);
         let metrics = validate_endpoint(EndpointField::OtlpMetrics, &self.otlp_metrics_endpoint);
-        match (otlp, metrics) {
-            (Ok(otlp_endpoint), Ok(otlp_metrics_endpoint)) => Ok(ObservabilitySettings {
+        let grafana = validate_grafana_url(&self.grafana_url);
+        let uid = validate_dashboard_uid(&self.grafana_mcp_dashboard_uid);
+        match (otlp, metrics, grafana, uid) {
+            (
+                Ok(otlp_endpoint),
+                Ok(otlp_metrics_endpoint),
+                Ok(grafana_url),
+                Ok(grafana_mcp_dashboard_uid),
+            ) => Ok(ObservabilitySettings {
                 otlp_endpoint,
                 otlp_metrics_endpoint,
+                grafana_url,
+                grafana_mcp_dashboard_uid,
             }),
-            (otlp, metrics) => Err([otlp.err(), metrics.err()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join("; ")),
+            (otlp, metrics, grafana, uid) => {
+                Err([otlp.err(), metrics.err(), grafana.err(), uid.err()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("; "))
+            }
         }
     }
 }
@@ -116,40 +179,16 @@ pub fn validate_endpoint(field: EndpointField, raw: &str) -> Result<String, Stri
     if value.is_empty() {
         return Ok(String::new());
     }
-    if value.len() > MAX_ENDPOINT_LEN {
-        return Err(format!("{name}: longer than {MAX_ENDPOINT_LEN} characters"));
-    }
     let example = match field {
         EndpointField::Otlp => "http://otel-collector.observability:4318",
         EndpointField::OtlpMetrics => "http://prometheus.monitoring:9090/api/v1/otlp/v1/metrics",
     };
-    if !value.contains("://") {
-        return Err(format!(
-            "{name}: an http:// or https:// URL is required, such as {example} (deckwatch \
-             exports OTLP over HTTP)"
-        ));
-    }
-    let url = Url::parse(value).map_err(|e| format!("{name}: not a valid URL ({e})"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(format!(
-            "{name}: the scheme must be http or https (got {}://)",
-            url.scheme()
-        ));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(format!(
-            "{name}: must not contain a username or password (deckwatch sends no credentials \
-             to an endpoint from settings)"
-        ));
-    }
-    if url.query().is_some() || url.fragment().is_some() || value.contains(['?', '#']) {
-        return Err(format!(
-            "{name}: must not contain a query string or fragment"
-        ));
-    }
-    if url.host_str().is_none_or(str::is_empty) {
-        return Err(format!("{name}: a host is required"));
-    }
+    let url = http_url(
+        name,
+        value,
+        &format!("such as {example} (deckwatch exports OTLP over HTTP)"),
+        "deckwatch sends no credentials to an endpoint from settings",
+    )?;
     let path = url.path().trim_end_matches('/');
     match field {
         EndpointField::Otlp => {
@@ -175,6 +214,92 @@ pub fn validate_endpoint(field: EndpointField, raw: &str) -> Result<String, Stri
             Ok(value.to_string())
         }
     }
+}
+
+/// Validate `grafana_url` and return it normalized ("" when empty): the
+/// endpoints' URL checks ([`validate_endpoint`]), and a trailing `/`
+/// dropped. A path is kept, for a Grafana served under one
+/// (`https://example.com/grafana`). Plain http is accepted, as for the
+/// endpoints: deckwatch never requests this URL, users' browsers open it.
+pub fn validate_grafana_url(raw: &str) -> Result<String, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    http_url(
+        GRAFANA_URL_SETTING,
+        value,
+        "such as https://grafana.example.com",
+        "the link is shown to everyone who can open deckwatch",
+    )?;
+    Ok(value.trim_end_matches('/').to_string())
+}
+
+/// Validate `grafana_mcp_dashboard_uid` and return it trimmed ("" when
+/// empty: the bundled dashboard's uid, [`DEFAULT_MCP_DASHBOARD_UID`]). A
+/// Grafana uid is at most [`MAX_DASHBOARD_UID_LEN`] letters, digits, `-` and
+/// `_`, which also keeps it one segment of the link's path.
+pub fn validate_dashboard_uid(raw: &str) -> Result<String, String> {
+    let name = GRAFANA_MCP_DASHBOARD_UID_SETTING;
+    let value = raw.trim();
+    if value.len() > MAX_DASHBOARD_UID_LEN {
+        return Err(format!(
+            "{name}: longer than {MAX_DASHBOARD_UID_LEN} characters"
+        ));
+    }
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "{name}: a Grafana dashboard uid has only letters, digits, - and _ (the bundled MCP \
+             dashboard's is {DEFAULT_MCP_DASHBOARD_UID})"
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// The checks every URL in the block gets: an absolute `http://` or
+/// `https://` URL with a host, at most [`MAX_ENDPOINT_LEN`] characters,
+/// without a username or password, query string or fragment, which are
+/// where tokens end up in a URL. `value` is trimmed and not empty;
+/// `scheme_hint` ends the message about a missing scheme, and
+/// `credentials_hint` says why a username or password is refused.
+fn http_url(
+    name: &str,
+    value: &str,
+    scheme_hint: &str,
+    credentials_hint: &str,
+) -> Result<Url, String> {
+    if value.len() > MAX_ENDPOINT_LEN {
+        return Err(format!("{name}: longer than {MAX_ENDPOINT_LEN} characters"));
+    }
+    if !value.contains("://") {
+        return Err(format!(
+            "{name}: an http:// or https:// URL is required, {scheme_hint}"
+        ));
+    }
+    let url = Url::parse(value).map_err(|e| format!("{name}: not a valid URL ({e})"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "{name}: the scheme must be http or https (got {}://)",
+            url.scheme()
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!(
+            "{name}: must not contain a username or password ({credentials_hint})"
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() || value.contains(['?', '#']) {
+        return Err(format!(
+            "{name}: must not contain a query string or fragment"
+        ));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{name}: a host is required"));
+    }
+    Ok(url)
 }
 
 /// One of the signals deckwatch exports.

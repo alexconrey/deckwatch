@@ -17,6 +17,7 @@ fn settings(otlp_endpoint: &str, otlp_metrics_endpoint: &str) -> ObservabilitySe
     ObservabilitySettings {
         otlp_endpoint: otlp_endpoint.to_string(),
         otlp_metrics_endpoint: otlp_metrics_endpoint.to_string(),
+        ..Default::default()
     }
 }
 
@@ -158,6 +159,142 @@ fn settings_validation_reports_both_fields() {
     );
     assert!(ObservabilitySettings::default().is_empty());
     assert!(!settings("", PROMETHEUS).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The Grafana link
+// ---------------------------------------------------------------------------
+
+fn grafana(url: &str, uid: &str) -> ObservabilitySettings {
+    ObservabilitySettings {
+        grafana_url: url.to_string(),
+        grafana_mcp_dashboard_uid: uid.to_string(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_grafana_url_is_an_http_base_url_without_credentials() {
+    for (value, normalized) in [
+        ("", ""),
+        ("   ", ""),
+        ("https://grafana.example.com", "https://grafana.example.com"),
+        (
+            " https://grafana.example.com/ ",
+            "https://grafana.example.com",
+        ),
+        // Grafana served under a path (root_url with a sub-path).
+        (
+            "https://example.com/grafana/",
+            "https://example.com/grafana",
+        ),
+        (
+            "http://grafana.monitoring:3000",
+            "http://grafana.monitoring:3000",
+        ),
+    ] {
+        assert_eq!(
+            validate_grafana_url(value).as_deref(),
+            Ok(normalized),
+            "{value:?}"
+        );
+    }
+
+    let too_long = format!("https://grafana.example.com/{}", "a".repeat(2048));
+    for (value, expected) in [
+        (
+            "grafana.example.com",
+            "an http:// or https:// URL is required, such as https://grafana.example.com",
+        ),
+        (
+            "ftp://grafana.example.com",
+            "the scheme must be http or https",
+        ),
+        (
+            "https://admin:secret@grafana.example.com",
+            "must not contain a username or password",
+        ),
+        (
+            "https://grafana.example.com/?orgId=1",
+            "must not contain a query string or fragment",
+        ),
+        (
+            "https://grafana.example.com/#panel",
+            "must not contain a query string or fragment",
+        ),
+        (too_long.as_str(), "longer than 2048 characters"),
+        ("https://", "not a valid URL"),
+    ] {
+        let err = validate_grafana_url(value).expect_err(value);
+        assert!(err.starts_with("observability.grafana_url: "), "{err}");
+        assert!(err.contains(expected), "{value}: {err}");
+        assert!(!err.contains("secret"), "{err}");
+    }
+}
+
+#[test]
+fn the_dashboard_uid_is_a_grafana_uid() {
+    let longest = "u".repeat(MAX_DASHBOARD_UID_LEN);
+    for (value, normalized) in [
+        ("", ""),
+        (" deckwatch-mcp ", "deckwatch-mcp"),
+        ("A1_b-2", "A1_b-2"),
+        (longest.as_str(), longest.as_str()),
+    ] {
+        assert_eq!(
+            validate_dashboard_uid(value).as_deref(),
+            Ok(normalized),
+            "{value:?}"
+        );
+    }
+    let too_long = "u".repeat(MAX_DASHBOARD_UID_LEN + 1);
+    for (value, expected) in [
+        (too_long.as_str(), "longer than 40 characters"),
+        ("deckwatch mcp", "only letters, digits, - and _"),
+        // Anything that would change the link's path or query.
+        ("../admin", "only letters, digits, - and _"),
+        ("d/deckwatch-mcp", "only letters, digits, - and _"),
+        ("uid?orgId=2", "only letters, digits, - and _"),
+    ] {
+        let err = validate_dashboard_uid(value).expect_err(value);
+        assert!(
+            err.starts_with("observability.grafana_mcp_dashboard_uid: "),
+            "{err}"
+        );
+        assert!(err.contains(expected), "{value}: {err}");
+    }
+}
+
+/// An empty uid links to the bundled MCP dashboard, so the default has to
+/// be the uid in `dashboards/deckwatch-mcp.json`.
+#[test]
+fn the_default_dashboard_uid_is_the_bundled_mcp_dashboards() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/dashboards/deckwatch-mcp.json");
+    let dashboard: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read the dashboard"))
+            .expect("parse the dashboard");
+    assert_eq!(dashboard["uid"], DEFAULT_MCP_DASHBOARD_UID);
+}
+
+#[test]
+fn settings_validation_covers_the_grafana_link() {
+    assert_eq!(
+        grafana("https://grafana.example.com/", " my-mcp ").validated(),
+        Ok(grafana("https://grafana.example.com", "my-mcp"))
+    );
+    let err = grafana("grafana:3000", "d/x").validated().unwrap_err();
+    assert!(err.starts_with("observability.grafana_url: "), "{err}");
+    assert!(
+        err.contains("; observability.grafana_mcp_dashboard_uid: "),
+        "{err}"
+    );
+
+    // The link alone is worth storing, and the export plan ignores it.
+    assert!(!grafana("https://grafana.example.com", "").is_empty());
+    assert!(!grafana("", "my-mcp").is_empty());
+    let plan = Plan::resolve(env(&[]), &grafana("https://grafana.example.com", "my-mcp"));
+    assert!(!plan.signals().any());
+    assert!(plan.notices.is_empty());
 }
 
 #[test]

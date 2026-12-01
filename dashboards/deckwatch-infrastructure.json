@@ -1129,7 +1129,7 @@
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "options": { "colorMode": "background_solid", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto", "wideLayout": true },
       "fieldConfig": { "defaults": { "color": { "mode": "thresholds" }, "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] }, "unit": "short", "mappings": [] }, "overrides": [] },
-      "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "deckwatch_plugins_loaded or vector(0)", "legendFormat": "Loaded", "refId": "A", "instant": true }]
+      "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "max(deckwatch_plugins_loaded) or vector(0)", "legendFormat": "Loaded", "refId": "A", "instant": true }]
     },
     {
       "id": 62,

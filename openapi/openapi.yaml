@@ -747,8 +747,8 @@ paths:
         stored copy. `credentials` and git token bindings are server-managed
         and ignored here. Omitting `endpoints`, `observability`, `tracing` or
         `mcp_tuning.guardrails` keeps the stored value. Every endpoint change,
-        OTLP endpoints included, and every MCP guardrail change is written to
-        the audit log.
+        OTLP endpoints and the Grafana link included, and every MCP guardrail
+        change is written to the audit log.
 
         A plugin's masked `config` values are restored only while it runs the
         same code: when its `source` changes, or its `sha256` pin changes or is
@@ -761,7 +761,7 @@ paths:
             schema: { $ref: "#/components/schemas/DeckwatchSettings" }
       responses:
         "200": { description: Updated }
-        "400": { description: "Invalid endpoint or OTLP endpoint (scheme, userinfo, query, host) or AI provider region, or a masked plugin value that can't be restored" }
+        "400": { description: "Invalid endpoint, OTLP endpoint or Grafana URL (scheme, userinfo, query, host), Grafana dashboard uid or AI provider region, or a masked plugin value that can't be restored" }
 
   /api/settings/credentials:
     post:
@@ -1153,24 +1153,6 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AuditResponse" }
         "400": { description: Invalid order, cursor or since }
-  /api/prometheus/mcp_activity:
-    get:
-      tags: [MCP, Metrics]
-      summary: MCP tool call metrics for the MCP activity page
-      description: |
-        deckwatch's own MCP metrics (`deckwatch_mcp_tool_calls_total`,
-        `mcp_k8s_tool_calls_total` and their duration histograms) from the Prometheus
-        at `PROMETHEUS_URL`, through fixed queries. Without Prometheus, or when a
-        query fails, the response is 200 with `unavailable_reason` set and no data.
-        Sums every deckwatch instance that Prometheus scrapes.
-      parameters:
-        - { name: window, in: query, schema: { type: string, enum: [1h, 24h, 7d], default: 24h } }
-      responses:
-        "200":
-          description: Series and per-tool totals for the window
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/McpActivityResponse" }
   /metrics:
     get:
       tags: [Metrics]
@@ -1246,38 +1228,6 @@ components:
         session_id: { type: string }
         trace_id: { type: string, description: Present when deckwatch exports traces }
         duration_ms: { type: integer }
-    TimePoint:
-      type: object
-      required: [t, v]
-      properties:
-        t: { type: integer, description: Milliseconds since the epoch }
-        v: { type: number }
-    LabeledSeries:
-      type: object
-      required: [label, points]
-      properties:
-        label: { type: string, description: "The call outcome: ok, error or denied" }
-        points: { type: array, items: { $ref: "#/components/schemas/TimePoint" } }
-    ToolActivity:
-      type: object
-      required: [tool, calls, errors, denied]
-      properties:
-        tool: { type: string }
-        calls: { type: number, description: Calls in the window (Prometheus increase, so not always whole) }
-        errors: { type: number }
-        denied: { type: number }
-        p95_seconds: { type: number, nullable: true }
-    McpActivityResponse:
-      type: object
-      required: [window_seconds, step_seconds, calls_per_minute, apply_manifest_per_minute, p95_seconds, tools]
-      properties:
-        window_seconds: { type: integer }
-        step_seconds: { type: integer }
-        calls_per_minute: { type: array, items: { $ref: "#/components/schemas/LabeledSeries" } }
-        apply_manifest_per_minute: { type: array, items: { $ref: "#/components/schemas/LabeledSeries" } }
-        p95_seconds: { type: array, items: { $ref: "#/components/schemas/TimePoint" } }
-        tools: { type: array, maxItems: 25, items: { $ref: "#/components/schemas/ToolActivity" } }
-        unavailable_reason: { type: string, description: "Set when Prometheus isn't configured or a query failed" }
     Health:
       type: object
       properties:
@@ -1737,10 +1687,12 @@ components:
     ObservabilitySettings:
       type: object
       description: |
-        Where deckwatch exports its own telemetry over OTLP/HTTP; "" = not
-        set. http:// or https://, no userinfo, query or fragment, at most
-        2048 characters. Read at startup: a change applies after a restart.
-        An `OTEL_EXPORTER_OTLP_*ENDPOINT` variable wins, per signal.
+        Where deckwatch exports its own telemetry over OTLP/HTTP, and the
+        Grafana the MCP activity page links to; "" = not set. The URLs are
+        http:// or https://, without userinfo, query or fragment, at most
+        2048 characters. The OTLP endpoints are read at startup, so a change
+        applies after a restart, and an `OTEL_EXPORTER_OTLP_*ENDPOINT`
+        variable wins, per signal. The Grafana link applies at once.
       properties:
         otlp_endpoint:
           type: string
@@ -1750,6 +1702,16 @@ components:
           type: string
           description: Full URL of an OTLP metrics receiver, used as is.
           example: "http://prometheus.monitoring:9090/api/v1/otlp/v1/metrics"
+        grafana_url:
+          type: string
+          description: Base URL of the Grafana with deckwatch's dashboards; a trailing `/` is dropped. The MCP activity page links to `<grafana_url>/d/<grafana_mcp_dashboard_uid>`.
+          example: "https://grafana.example.com"
+        grafana_mcp_dashboard_uid:
+          type: string
+          maxLength: 40
+          pattern: "^[A-Za-z0-9_-]*$"
+          description: 'The uid of the MCP dashboard in that Grafana; "" = `deckwatch-mcp`, the uid of the bundled `dashboards/deckwatch-mcp.json`.'
+          example: deckwatch-mcp
 
     OtlpSignalExport:
       type: object

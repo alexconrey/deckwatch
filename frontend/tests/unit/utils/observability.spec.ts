@@ -1,21 +1,27 @@
 import { describe, expect, it } from "vitest";
-import type { ObservabilityStatus, OtlpSignalExport, OtlpSignalStatus } from "@/types/api";
+import type { ObservabilitySettings, ObservabilityStatus, OtlpSignalExport, OtlpSignalStatus } from "@/types/api";
 import {
   changesOnRestart,
   current,
   dismissRetiredNotice,
+  DEFAULT_MCP_DASHBOARD_UID,
   emptyObservability,
   exportSummary,
+  mcpDashboardBase,
+  mcpDashboardUrl,
   overrideHint,
   retiredNoticeDismissed,
   RETIRED_NOTICE_KEY,
   sourceLabel,
+  validateDashboardUid,
+  validateGrafanaUrl,
   validateObservability,
   validateOtlpEndpoint,
 } from "@/utils/observability";
 
 const COLLECTOR = "http://otel-collector.observability:4318";
 const PROMETHEUS = "http://prometheus.monitoring:9090/api/v1/otlp/v1/metrics";
+const GRAFANA = "https://grafana.example.com";
 
 function exported(overrides: Partial<OtlpSignalExport> = {}): OtlpSignalExport {
   return {
@@ -75,11 +81,64 @@ describe("validateOtlpEndpoint", () => {
 
 describe("validateObservability", () => {
   it("names the first invalid field", () => {
+    const settings = (overrides: Partial<ObservabilitySettings>) => ({ ...emptyObservability(), ...overrides });
     expect(validateObservability(emptyObservability())).toBeNull();
-    expect(validateObservability({ otlp_endpoint: COLLECTOR, otlp_metrics_endpoint: PROMETHEUS })).toBeNull();
     expect(
-      validateObservability({ otlp_endpoint: COLLECTOR, otlp_metrics_endpoint: "http://prometheus:9090" }),
+      validateObservability(
+        settings({ otlp_endpoint: COLLECTOR, otlp_metrics_endpoint: PROMETHEUS, grafana_url: GRAFANA }),
+      ),
+    ).toBeNull();
+    expect(
+      validateObservability(settings({ otlp_endpoint: COLLECTOR, otlp_metrics_endpoint: "http://prometheus:9090" })),
     ).toMatch(/^OTLP metrics endpoint: /);
+    expect(validateObservability(settings({ grafana_url: "grafana.example.com" }))).toMatch(/^Grafana URL: /);
+    expect(validateObservability(settings({ grafana_mcp_dashboard_uid: "d/x" }))).toMatch(/^MCP dashboard uid: /);
+  });
+});
+
+describe("the Grafana link", () => {
+  it("accepts an http(s) base URL, with a path, and empty", () => {
+    for (const value of ["", "  ", GRAFANA, `${GRAFANA}/`, "https://example.com/grafana", "http://grafana:3000"]) {
+      expect(validateGrafanaUrl(value), value).toBeNull();
+    }
+  });
+
+  it("refuses what the server refuses", () => {
+    expect(validateGrafanaUrl("grafana.example.com")).toContain("such as https://grafana.example.com");
+    expect(validateGrafanaUrl("javascript:alert(1)")).not.toBeNull();
+    expect(validateGrafanaUrl("ftp://grafana.example.com")).toContain("Use http:// or https://");
+    expect(validateGrafanaUrl("https://admin:secret@grafana.example.com")).toContain("username or password");
+    expect(validateGrafanaUrl(`${GRAFANA}/?orgId=1`)).toContain("query string");
+    expect(validateGrafanaUrl(`${GRAFANA}/#x`)).toContain("query string");
+  });
+
+  it("checks the uid like Grafana", () => {
+    for (const value of ["", "deckwatch-mcp", "A1_b-2", "u".repeat(40)]) {
+      expect(validateDashboardUid(value), value).toBeNull();
+    }
+    for (const value of ["u".repeat(41), "deckwatch mcp", "../admin", "d/deckwatch-mcp", "uid?x=1"]) {
+      expect(validateDashboardUid(value), value).not.toBeNull();
+    }
+  });
+
+  it("links to the MCP dashboard, the bundled one by default", () => {
+    expect(mcpDashboardBase({ grafana_url: `${GRAFANA}/`, grafana_mcp_dashboard_uid: "" })).toBe(
+      `${GRAFANA}/d/${DEFAULT_MCP_DASHBOARD_UID}`,
+    );
+    expect(mcpDashboardBase({ grafana_url: "https://example.com/grafana", grafana_mcp_dashboard_uid: " mine " })).toBe(
+      "https://example.com/grafana/d/mine",
+    );
+    expect(mcpDashboardUrl({ grafana_url: GRAFANA, grafana_mcp_dashboard_uid: "" }, "24h")).toBe(
+      `${GRAFANA}/d/deckwatch-mcp?from=now-24h&to=now`,
+    );
+  });
+
+  it("links nowhere without a valid Grafana URL or uid", () => {
+    expect(mcpDashboardUrl(null, "1h")).toBeNull();
+    expect(mcpDashboardUrl(emptyObservability(), "1h")).toBeNull();
+    // Stored some other way: never an href that isn't http(s).
+    expect(mcpDashboardUrl({ grafana_url: "javascript:alert(1)" }, "1h")).toBeNull();
+    expect(mcpDashboardUrl({ grafana_url: GRAFANA, grafana_mcp_dashboard_uid: "../admin" }, "1h")).toBeNull();
   });
 });
 

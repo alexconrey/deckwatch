@@ -1,7 +1,9 @@
-// Helpers for Settings → Observability → OpenTelemetry export: the OTLP
-// endpoints deckwatch exports its own telemetry to. Validation mirrors
-// validate_endpoint in src/telemetry/endpoints.rs so operators get feedback
-// while typing; the server validates again on save and is the authority.
+// Helpers for Settings → Observability: the OTLP endpoints deckwatch exports
+// its own telemetry to, and the Grafana the MCP activity page links to.
+// Validation mirrors validate_endpoint, validate_grafana_url and
+// validate_dashboard_uid in src/telemetry/endpoints.rs so operators get
+// feedback while typing; the server validates again on save and is the
+// authority.
 import type {
   ObservabilitySettings,
   ObservabilityStatus,
@@ -11,9 +13,13 @@ import type {
   OtlpSource,
 } from "@/types/api";
 
-export type OtlpField = keyof ObservabilitySettings;
+export type OtlpField = "otlp_endpoint" | "otlp_metrics_endpoint";
+
+/** The uid of the bundled MCP dashboard (dashboards/deckwatch-mcp.json). */
+export const DEFAULT_MCP_DASHBOARD_UID = "deckwatch-mcp";
 
 const MAX_LENGTH = 2048;
+const MAX_UID_LENGTH = 40;
 const SIGNAL_PATHS = ["/v1/traces", "/v1/metrics", "/v1/logs"];
 
 /** The signals each field carries. */
@@ -29,22 +35,19 @@ export const SIGNAL_LABELS: Record<OtlpSignal, string> = {
 };
 
 export function emptyObservability(): ObservabilitySettings {
-  return { otlp_endpoint: "", otlp_metrics_endpoint: "" };
+  return { otlp_endpoint: "", otlp_metrics_endpoint: "", grafana_url: "", grafana_mcp_dashboard_uid: "" };
 }
 
 /**
- * Validate an OTLP endpoint. Returns an error message, or null when the value
- * is acceptable (empty means "not set").
+ * The checks every URL in the block gets: an absolute http:// or https:// URL
+ * with a host, without credentials, query string or fragment. Returns the
+ * parsed URL, or an error message. `value` is trimmed and not empty.
  */
-export function validateOtlpEndpoint(field: OtlpField, raw: string): string | null {
-  const value = raw.trim();
-  if (value === "") return null;
+function checkUrl(value: string, missingScheme: string): URL | string {
   if (value.length > MAX_LENGTH) return `Longer than ${MAX_LENGTH} characters.`;
   // Without a scheme, "collector:4317" would parse as a URL with the scheme
   // "collector".
-  if (!value.includes("://")) {
-    return "Use an http:// or https:// URL: deckwatch exports OTLP over HTTP.";
-  }
+  if (!value.includes("://")) return missingScheme;
   let url: URL;
   try {
     url = new URL(value);
@@ -61,6 +64,18 @@ export function validateOtlpEndpoint(field: OtlpField, raw: string): string | nu
     return "Must not contain a query string or fragment.";
   }
   if (!url.hostname) return "A host is required.";
+  return url;
+}
+
+/**
+ * Validate an OTLP endpoint. Returns an error message, or null when the value
+ * is acceptable (empty means "not set").
+ */
+export function validateOtlpEndpoint(field: OtlpField, raw: string): string | null {
+  const value = raw.trim();
+  if (value === "") return null;
+  const url = checkUrl(value, "Use an http:// or https:// URL: deckwatch exports OTLP over HTTP.");
+  if (typeof url === "string") return url;
   const path = url.pathname.replace(/\/+$/, "");
   if (field === "otlp_endpoint") {
     const suffix = SIGNAL_PATHS.find((p) => path.endsWith(p));
@@ -73,17 +88,63 @@ export function validateOtlpEndpoint(field: OtlpField, raw: string): string | nu
   return null;
 }
 
-/** The first invalid endpoint's error, prefixed with its field, or null. */
-export function validateObservability(settings: ObservabilitySettings): string | null {
-  const labels: Record<OtlpField, string> = {
-    otlp_endpoint: "OTLP endpoint",
-    otlp_metrics_endpoint: "OTLP metrics endpoint",
-  };
-  for (const field of Object.keys(labels) as OtlpField[]) {
-    const error = validateOtlpEndpoint(field, settings[field]);
-    if (error) return `${labels[field]}: ${error}`;
-  }
+/**
+ * Validate the Grafana URL. Returns an error message, or null when the value
+ * is acceptable (empty means "no link").
+ */
+export function validateGrafanaUrl(raw: string): string | null {
+  const value = raw.trim();
+  if (value === "") return null;
+  const url = checkUrl(value, "Use an http:// or https:// URL, such as https://grafana.example.com.");
+  return typeof url === "string" ? url : null;
+}
+
+/**
+ * Validate the MCP dashboard's uid. Returns an error message, or null when
+ * the value is acceptable (empty means the bundled dashboard's uid).
+ */
+export function validateDashboardUid(raw: string): string | null {
+  const value = raw.trim();
+  if (value.length > MAX_UID_LENGTH) return `At most ${MAX_UID_LENGTH} characters.`;
+  if (!/^[A-Za-z0-9_-]*$/.test(value)) return "Only letters, digits, - and _, as in a Grafana dashboard uid.";
   return null;
+}
+
+/** The first invalid setting's error, prefixed with its field, or null. */
+export function validateObservability(settings: ObservabilitySettings): string | null {
+  const checks: [label: string, error: string | null][] = [
+    ["OTLP endpoint", validateOtlpEndpoint("otlp_endpoint", settings.otlp_endpoint)],
+    ["OTLP metrics endpoint", validateOtlpEndpoint("otlp_metrics_endpoint", settings.otlp_metrics_endpoint)],
+    ["Grafana URL", validateGrafanaUrl(settings.grafana_url ?? "")],
+    ["MCP dashboard uid", validateDashboardUid(settings.grafana_mcp_dashboard_uid ?? "")],
+  ];
+  const failed = checks.find(([, error]) => error);
+  return failed ? `${failed[0]}: ${failed[1]}` : null;
+}
+
+/**
+ * The MCP dashboard in the configured Grafana, `<grafana_url>/d/<uid>`, or
+ * null without a valid Grafana URL. Checked again here: an href must never be
+ * anything but an http(s) URL.
+ */
+export function mcpDashboardBase(settings: Partial<ObservabilitySettings> | null | undefined): string | null {
+  const base = (settings?.grafana_url ?? "").trim().replace(/\/+$/, "");
+  const uid = (settings?.grafana_mcp_dashboard_uid ?? "").trim() || DEFAULT_MCP_DASHBOARD_UID;
+  if (base === "" || validateGrafanaUrl(base) || validateDashboardUid(uid)) return null;
+  return `${base}/d/${uid}`;
+}
+
+/**
+ * The link to the MCP dashboard for the last `range`, a Grafana relative
+ * time such as "24h", or null without a Grafana URL.
+ */
+export function mcpDashboardUrl(
+  settings: Partial<ObservabilitySettings> | null | undefined,
+  range: string,
+): string | null {
+  const base = mcpDashboardBase(settings);
+  if (!base) return null;
+  return `${base}?${new URLSearchParams({ from: `now-${range}`, to: "now" }).toString()}`;
 }
 
 export function sourceLabel(source: OtlpSource): string {

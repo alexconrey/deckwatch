@@ -539,35 +539,116 @@ Rows are kept for 365 days and up to 100,000 rows, then pruned hourly. Set
 
 ### MCP activity page
 
-**MCP** in the top bar opens the MCP activity page. It shows the last hour,
-24 hours or 7 days:
+**MCP** in the top bar opens the MCP activity page. For the last hour, 24
+hours or 7 days, **Changes and denials** lists the MCP audit rows above,
+newest first, filterable by action, outcome and client. They come from
+deckwatch's database, so the page works without Prometheus or Grafana. The
+client column says what the client said about itself (`client says
+claude-code 2.1.0`), never who made the call. A **View trace** link appears
+when deckwatch exports traces (the row has a trace id) and a tracing UI is set
+in Settings → Observability (`tracing.ui_url`).
 
-- **Changes and denials**: the MCP audit rows above, newest first, filterable
-  by action, outcome and client. The client column says what the client said
-  about itself (`client says claude-code 2.1.0`), never who made the call. A
-  **View trace** link appears when deckwatch exports traces (the row has a
-  trace id) and a tracing UI is set in Settings → Observability
-  (`tracing.ui_url`).
-- **Tool calls**: calls per minute, the share that failed or were denied, the
-  p95 duration and `apply_manifest` calls per minute over time, and calls,
-  errors, denials and p95 per tool. These come from Prometheus (deckwatch's own
-  `/metrics`, scraped by the `PROMETHEUS_URL` Prometheus) through fixed queries
-  (`GET /api/prometheus/mcp_activity`). Without Prometheus the page says so and
-  shows only the audit rows. Like the bundled Grafana dashboard, it sums every
-  deckwatch instance that Prometheus scrapes.
-
-The audit rows come from `GET /api/audit`, which filters on `source`, `action`,
+The rows come from `GET /api/audit`, which filters on `source`, `action`,
 `tool`, `client`, `outcome`, `resource_type`, `namespace` and `since`, and
 returns pages newest first (`order=asc` for oldest first) linked by
 `next_cursor`.
 
-Prometheus `/metrics` counts each tool call once:
-`deckwatch_mcp_tool_calls_total{tool,status}` counts the calls deckwatch
-serves itself (and calls a guardrail refused, as `status="denied"`), and
-`mcp_k8s_tool_calls_total{tool,status}` counts the ones mcp-k8s runs,
-including those deckwatch intercepts and then hands on (such as
-`apply_manifest`). `deckwatch_mcp_requests_total{method,status}` labels
-methods outside the MCP specification as `_OTHER`.
+Tool call rates, errors, denials and latency are in Grafana ([Metrics in
+Grafana](#metrics-in-grafana)). **Open in Grafana** opens the MCP dashboard
+over the window the page shows, at
+`<grafana_url>/d/<uid>?from=now-24h&to=now`. Set the Grafana URL in
+**Settings → Observability** (`observability.grafana_url`, the base URL your
+browser opens Grafana at). The uid is `deckwatch-mcp`, the bundled dashboard's,
+unless you set `observability.grafana_mcp_dashboard_uid` because you imported
+it under another one. Both apply as soon as they are saved, and changes are
+written to the audit log. Without a Grafana URL, the page says where to set
+it.
+
+### Metrics in Grafana
+
+deckwatch doesn't chart MCP metrics itself: the Grafana dashboards in the
+repository's `dashboards/` directory do. Their MCP panels read the
+OpenTelemetry histogram `mcp.server.operation.duration`, one observation per
+MCP request, which deckwatch exports over OTLP for its own tools and the
+mcp-k8s tools alike (see
+[TRACING.md](TRACING.md#105-mcp-requests)). One metric covers every tool
+call, so nothing is counted twice or missed.
+
+**1. Send deckwatch's metrics to Prometheus.** Prometheus 3 accepts OTLP when
+it runs with `--web.enable-otlp-receiver`. Set **Settings → Observability →
+OTLP metrics endpoint** (`observability.otlp_metrics_endpoint`) to its
+receiver, such as `http://prometheus.monitoring:9090/api/v1/otlp/v1/metrics`,
+or set `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, and restart deckwatch. The
+dashboards expect Prometheus's default name translation:
+
+```yaml
+# prometheus.yml
+otlp:
+  translation_strategy: UnderscoreEscapingWithSuffixes  # the default
+```
+
+The histogram then arrives as `mcp_server_operation_duration_seconds_bucket`,
+`_sum` and `_count`, with the labels `mcp_method_name`, `gen_ai_tool_name`,
+`gen_ai_operation_name`, `error_type`, `mcp_k8s_action` (`read`, `write`,
+`delete` or `exec`) and `mcp_k8s_decision` (`allowed` or `denied`). A denied
+call has `mcp_k8s_decision="denied"` and `error_type="permission_denied"`,
+whichever guardrail refused it: deckwatch's namespace allowlist, or mcp-k8s's
+permission settings or workload policy. (The audit log records refusals
+inside mcp-k8s with `outcome` `error` for now, so the MCP activity page's
+`denied` filter shows fewer calls than the dashboards' denied panels count.)
+
+**The `job` label.** The OTLP receiver sets `job` from deckwatch's resource:
+`<service.namespace>/<service.name>`, or just `<service.name>` without a
+namespace. The service name is `deckwatch` (`OTEL_SERVICE_NAME`, Helm
+`telemetry.otlp.serviceName`), so the job is `deckwatch` unless you set
+`service.namespace` (in `OTEL_RESOURCE_ATTRIBUTES`, or Helm
+`telemetry.otlp.resourceAttributes`). Every MCP panel filters on the
+dashboards' **Job (OTLP)** variable, `deckwatch` by default, so a standalone
+mcp-k8s that exports the same histogram to the same Prometheus doesn't show
+up in deckwatch's panels. Pick deckwatch's job there, and save the dashboard,
+if it isn't `deckwatch`.
+
+`service.instance.id` becomes the `instance` label, and deckwatch doesn't set
+one. With more than one replica, give each pod its own, so their series don't
+overwrite each other:
+
+```yaml
+# Helm values
+telemetry:
+  otlp:
+    resourceAttributes:
+      service.instance.id: $(POD_NAME)
+```
+
+**2. Import the dashboards.** In Grafana, **Dashboards → New → Import**,
+upload each file from `dashboards/` and pick your Prometheus data source:
+
+| File | uid | Shows |
+|---|---|---|
+| `deckwatch-mcp.json` | `deckwatch-mcp` | MCP requests and tool calls: rates, latency, errors, denials, by tool and action |
+| `deckwatch-overview.json` | `deckwatch-overview` | Deployments, the HTTP and Kubernetes APIs, GitOps, audit events, the frontend, and an AI / MCP row |
+| `deckwatch-infrastructure.json` | `deckwatch-infrastructure` | The deckwatch container and pod, and plugins |
+
+Keep the uids: the MCP activity page links to `deckwatch-mcp` unless you set
+another one. The MCP panels read the OTLP histogram; the rest read deckwatch's
+Prometheus `/metrics` (scraped through the chart's ServiceMonitor, see
+[METRICS.md](METRICS.md)), cAdvisor and kube-state-metrics.
+
+**Rates.** deckwatch exports metrics every 60 seconds by default
+(`OTEL_METRIC_EXPORT_INTERVAL`, in milliseconds). The MCP panels set a
+one-minute minimum step, so Grafana's `$__rate_interval` always spans several
+exports. If you export less often, raise the panels' minimum step to match.
+The tables and the pie chart count calls over the dashboard's time range.
+
+deckwatch's Prometheus `/metrics` still has its own MCP counters:
+`deckwatch_mcp_tool_calls_total{tool,status}` counts the calls deckwatch serves
+itself (and calls a guardrail refused, as `status="denied"`), and
+`deckwatch_mcp_requests_total{method,status}` labels methods outside the MCP
+specification as `_OTHER`. `/metrics` also shows the counters the mcp-k8s
+library keeps for the calls it runs (`mcp_k8s_tool_calls_total` and
+`mcp_k8s_tool_call_duration_seconds`). mcp-k8s 0.7 deprecated those, along with
+the standalone server's `mcp_requests_total`, and 0.8 removes them, so nothing
+in deckwatch reads them: use the OTLP histogram.
 
 ---
 

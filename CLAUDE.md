@@ -109,6 +109,11 @@ helm/deckwatch/                   # Helm chart
     pvc-database.yaml             # SQLite PVC (conditional on storage type)
     servicemonitor.yaml           # Prometheus ServiceMonitor (optional)
     ...
+dashboards/                       # Grafana dashboards, imported by hand (not in the chart).
+                                  #   MCP panels read the OTLP histogram
+                                  #   mcp_server_operation_duration_seconds, filtered by a
+                                  #   job variable; tests/dashboard_validation.rs and
+                                  #   tests/deprecated_mcp_metrics.rs guard them
 docs/                             # Published documentation (mdBook)
   ARCHITECTURE.md                 # System architecture
   MCP.md                          # MCP integration guide

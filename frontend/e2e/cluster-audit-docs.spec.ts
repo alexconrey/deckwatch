@@ -1,5 +1,5 @@
 import { expect, test } from "./fixtures";
-import { FIXED_NOW } from "./support/data";
+import { FIXED_NOW, GRAFANA_URL } from "./support/data";
 import { choose, openMenu } from "./support/ui";
 
 test.describe("Cluster overview", () => {
@@ -66,22 +66,14 @@ test.describe("MCP activity", () => {
   const DAY_AGO = new Date(FIXED_NOW.getTime() - 24 * 3600 * 1000).toISOString();
   const WEEK_AGO = new Date(FIXED_NOW.getTime() - 7 * 24 * 3600 * 1000).toISOString();
 
-  test("the app bar opens it, and it loads the metrics and the MCP rows of the last 24 hours", async ({
-    app,
-    page,
-    mockApi,
-  }) => {
+  test("the app bar opens it, and it loads the MCP rows of the last 24 hours", async ({ app, page, mockApi }) => {
     await app.goto("/applications");
     await page.getByTestId("mcp-activity-nav").click();
     await expect(page).toHaveURL(/\/mcp-activity$/);
 
-    const metrics = await mockApi.waitForRequest("GET", "/prometheus/mcp_activity");
-    expect(metrics.query.get("window")).toBe("24h");
-    const rows = mockApi.requests("GET", "/audit").at(-1)!;
+    const rows = await mockApi.waitForRequest("GET", "/audit");
     expect(Object.fromEntries(rows.query)).toEqual({ source: "mcp", since: DAY_AGO, limit: "50" });
 
-    await expect(page.getByTestId("kpi-calls")).toHaveText("3,286");
-    await expect(page.getByTestId("kpi-denied")).toHaveText("7");
     await expect(page.getByTestId("audit-row")).toHaveCount(4);
     const denied = page.getByTestId("audit-row").filter({ hasText: "delete_pod" });
     await expect(denied).toContainText("denied");
@@ -91,15 +83,29 @@ test.describe("MCP activity", () => {
     await expect(page.getByText("1 denied", { exact: true })).toBeVisible();
   });
 
-  test("the window toggle refetches both for the last 7 days", async ({ app, page, mockApi }) => {
+  test("Open in Grafana links to the MCP dashboard over the window", async ({ app, page }) => {
+    await app.goto("/mcp-activity");
+    const grafana = page.getByRole("link", { name: "Open in Grafana" });
+    await expect(grafana).toHaveAttribute("href", `${GRAFANA_URL}/d/deckwatch-mcp?from=now-24h&to=now`);
+    await expect(grafana).toHaveAttribute("target", "_blank");
+    await expect(grafana).toHaveAttribute("rel", /noopener/);
+    await expect(page.getByTestId("grafana-hint")).toHaveCount(0);
+  });
+
+  test("the window toggle refetches the rows and moves the Grafana range to the last 7 days", async ({
+    app,
+    page,
+    mockApi,
+  }) => {
     await app.goto("/mcp-activity");
     await page.getByRole("button", { name: "Last 7 days" }).click();
     await expect
-      .poll(() => mockApi.requests("GET", "/prometheus/mcp_activity").map((c) => c.query.get("window")))
-      .toContain("7d");
-    await expect
       .poll(() => mockApi.requests("GET", "/audit").map((c) => c.query.get("since")))
       .toContain(WEEK_AGO);
+    await expect(page.getByRole("link", { name: "Open in Grafana" })).toHaveAttribute(
+      "href",
+      `${GRAFANA_URL}/d/deckwatch-mcp?from=now-7d&to=now`,
+    );
   });
 
   test("the outcome filter narrows the rows", async ({ app, page, mockApi }) => {
@@ -110,12 +116,21 @@ test.describe("MCP activity", () => {
     await expect(page.getByTestId("audit-row")).toContainText("delete_pod");
   });
 
-  test("without Prometheus it says so and still lists the audit rows", async ({ app, page, mockState }) => {
-    mockState.features.prometheus = false;
+  test("without a Grafana URL it says where to set one, and still lists the audit rows", async ({
+    app,
+    page,
+    mockState,
+  }) => {
+    mockState.settings.observability!.grafana_url = "";
     await app.goto("/mcp-activity");
-    await expect(page.getByTestId("metrics-unavailable")).toContainText("prometheus not configured");
-    await expect(page.getByTestId("kpi-row")).toHaveCount(0);
     await expect(page.getByTestId("audit-row")).toHaveCount(4);
+    await expect(page.getByRole("link", { name: "Open in Grafana" })).toHaveCount(0);
+    const hint = page.getByTestId("grafana-hint");
+    await expect(hint).toContainText("set the Grafana URL in Settings → Observability");
+
+    await hint.getByRole("link", { name: "Settings → Observability" }).click();
+    await expect(page).toHaveURL(/\/settings\?section=observability$/);
+    await expect(page.getByRole("textbox", { name: "Grafana URL" })).toHaveValue("");
   });
 
   test("the audit log links to it and shows each row's source", async ({ app, page }) => {
