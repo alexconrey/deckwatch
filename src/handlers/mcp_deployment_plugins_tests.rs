@@ -1136,7 +1136,7 @@ async fn a_rest_create_with_an_opt_in_annotation_runs_the_plugin_in_that_create(
 
 /// A REST update of only `annotations` that adds the opt-in gets the
 /// plugin's changes in that same write. The Deployment's other annotations,
-/// and the rest of it, are kept.
+/// and the rest of it, its container's resources included, are kept.
 #[tokio::test]
 async fn a_rest_update_that_adds_the_opt_in_annotation_runs_the_plugin_in_that_write() {
     let mut before = web();
@@ -1144,6 +1144,8 @@ async fn a_rest_update_that_adds_the_opt_in_annotation_runs_the_plugin_in_that_w
         "team": "shop",
         "deployment.kubernetes.io/revision": "3",
     });
+    let resources = json!({ "requests": { "cpu": "100m" }, "limits": { "memory": "256Mi" } });
+    before["spec"]["template"]["spec"]["containers"][0]["resources"] = resources.clone();
     let cluster = Cluster::with(before.clone());
     let kube = cluster.kube();
     let dir = tempfile::tempdir().unwrap();
@@ -1163,6 +1165,7 @@ async fn a_rest_update_that_adds_the_opt_in_annotation_runs_the_plugin_in_that_w
     assert_eq!(annotations["team"], "shop");
     assert_eq!(annotations["deployment.kubernetes.io/revision"], "3");
     let container = &stored["spec"]["template"]["spec"]["containers"][0];
+    assert_eq!(container["resources"], resources);
     assert_eq!(container["image"], "nginx:1.27");
     assert_eq!(stored["spec"]["replicas"], 1);
     assert_eq!(

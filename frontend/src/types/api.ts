@@ -207,6 +207,7 @@ export interface UpdateDeploymentRequest {
   env?: { name: string; value: string }[];
   command?: string[];
   args?: string[];
+  // Replaced together; leave both out to keep the container's resources.
   resource_limits?: ResourceSpec;
   resource_requests?: ResourceSpec;
   liveness_probe?: ProbeInput;

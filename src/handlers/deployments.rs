@@ -623,7 +623,13 @@ pub async fn update(
                 if ports_specified {
                     container.ports = resolved_ports;
                 }
-                container.resources = build_resources(req.resource_requests, req.resource_limits);
+                // Like ports: an update that leaves both out, such as one of
+                // only annotations or pod labels, keeps the resources. Send
+                // empty ones to clear them.
+                if req.resource_requests.is_some() || req.resource_limits.is_some() {
+                    container.resources =
+                        build_resources(req.resource_requests, req.resource_limits);
+                }
                 if let Some(probe) = req.liveness_probe {
                     container.liveness_probe = Some(build_probe(probe));
                 }

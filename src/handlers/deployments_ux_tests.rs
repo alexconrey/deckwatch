@@ -727,3 +727,30 @@ fn cpu_request(cpu: &str) -> k8s_openapi::api::core::v1::ResourceRequirements {
         ..Default::default()
     }
 }
+
+/// Like the save, the dry run keeps the container's resources when the
+/// update leaves out both `resource_requests` and `resource_limits`, and
+/// replaces them when it gives either; empty ones clear them.
+#[test]
+fn apply_update_keeps_the_resources_an_update_leaves_out() {
+    let resources = |req: serde_json::Value| {
+        let req: UpdateDeploymentRequest = serde_json::from_value(req).unwrap();
+        let candidate = apply_update(deployment_with_resources(), req).unwrap();
+        candidate.spec.unwrap().template.spec.unwrap().containers[0]
+            .resources
+            .clone()
+            .unwrap()
+    };
+
+    let kept = resources(serde_json::json!({ "image": "app:v2" }));
+    assert_eq!(kept, cpu_request("100m"));
+    let kept = resources(serde_json::json!({ "pod_labels": { "tier": "web" } }));
+    assert_eq!(kept, cpu_request("100m"));
+
+    let replaced = resources(serde_json::json!({ "resource_requests": { "cpu": "250m" } }));
+    assert_eq!(replaced, cpu_request("250m"));
+
+    let cleared = resources(serde_json::json!({ "resource_requests": {}, "resource_limits": {} }));
+    assert!(cleared.requests.unwrap_or_default().is_empty());
+    assert!(cleared.limits.unwrap_or_default().is_empty());
+}

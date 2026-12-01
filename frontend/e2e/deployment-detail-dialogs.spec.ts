@@ -375,6 +375,23 @@ test.describe("Deployment detail: other dialogs", () => {
     await expect(dialog).toBeHidden();
   });
 
+  test("clearing every resource field sends empty resources", async ({ page, mockApi }) => {
+    await page.goto(WEB);
+    await page.getByRole("button", { name: "Edit" }).first().click();
+    const dialog = page.getByRole("dialog").filter({ hasText: "Edit Deployment" });
+    for (const field of ["CPU Request", "Memory Request", "CPU Limit", "Memory Limit"]) {
+      await dialog.getByLabel(field, { exact: true }).fill("");
+    }
+    await dialog.getByRole("button", { name: "Update Deployment" }).click();
+
+    // An update that leaves the resources out keeps them.
+    const put = await mockApi.waitForRequest("PUT", "/namespaces/default/deployments/web");
+    expect(put.body).toMatchObject({
+      resource_requests: { cpu: null, memory: null },
+      resource_limits: { cpu: null, memory: null },
+    });
+  });
+
   test("turning the autoscaler off deletes it", async ({ page, mockApi }) => {
     await page.goto(WEB);
     await page.getByRole("button", { name: "Edit" }).first().click();

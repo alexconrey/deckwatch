@@ -802,10 +802,12 @@ fn apply_update(mut dep: Deployment, req: UpdateDeploymentRequest) -> Result<Dep
                 if ports_specified {
                     container.ports = resolved_ports;
                 }
-                container.resources = crate::handlers::deployments::build_resources(
-                    req.resource_requests,
-                    req.resource_limits,
-                );
+                if req.resource_requests.is_some() || req.resource_limits.is_some() {
+                    container.resources = crate::handlers::deployments::build_resources(
+                        req.resource_requests,
+                        req.resource_limits,
+                    );
+                }
                 if let Some(probe) = req.liveness_probe {
                     container.liveness_probe =
                         Some(crate::handlers::deployments::build_probe(probe));
