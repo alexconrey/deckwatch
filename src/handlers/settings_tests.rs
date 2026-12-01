@@ -1186,6 +1186,7 @@ fn observability(otlp_endpoint: &str, otlp_metrics_endpoint: &str) -> Observabil
     ObservabilitySettings {
         otlp_endpoint: otlp_endpoint.to_string(),
         otlp_metrics_endpoint: otlp_metrics_endpoint.to_string(),
+        ..Default::default()
     }
 }
 
@@ -1325,6 +1326,112 @@ async fn otlp_endpoint_changes_are_audit_logged() {
             "observability.otlp_endpoint changed from not set to {COLLECTOR}; deckwatch's own \
              telemetry uses it after a restart"
         )
+    );
+}
+
+// ── The MCP activity page's Grafana link ────────────────────────────────────
+
+const GRAFANA: &str = "https://grafana.example.com";
+
+fn grafana_link(grafana_url: &str, uid: &str) -> ObservabilitySettings {
+    ObservabilitySettings {
+        grafana_url: grafana_url.to_string(),
+        grafana_mcp_dashboard_uid: uid.to_string(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn put_saves_the_grafana_link_and_audits_it() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (state, _) = seeded_state(tmp.path()).await;
+
+    let Json(mut payload) = get_settings(State(state.clone())).await.expect("get");
+    payload.observability = Some(grafana_link(&format!(" {GRAFANA}/ "), ""));
+    let Json(saved) = put_settings(State(state.clone()), Json(payload))
+        .await
+        .expect("put");
+    let expected = grafana_link(GRAFANA, "");
+    assert_eq!(saved.observability.as_ref(), Some(&expected));
+    assert_eq!(
+        load_settings_from_db(&state).await.observability,
+        Some(expected)
+    );
+    // GET is public; the link is no secret and comes back as saved.
+    let Json(got) = get_settings(State(state.clone())).await.expect("get");
+    assert_eq!(got.observability, Some(grafana_link(GRAFANA, "")));
+
+    let Json(mut payload) = get_settings(State(state.clone())).await.expect("get");
+    payload.observability = Some(grafana_link(GRAFANA, "team-mcp"));
+    let _ = put_settings(State(state.clone()), Json(payload))
+        .await
+        .expect("put");
+
+    let entries: Vec<_> = audit_entries(&state)
+        .await
+        .into_iter()
+        .filter(|e| e.resource_name.starts_with("observability."))
+        .collect();
+    let details: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| (e.resource_name.as_str(), e.detail.as_str()))
+        .collect();
+    // The link applies at once: no restart note.
+    let url_change = format!("observability.grafana_url changed from not set to {GRAFANA}");
+    assert_eq!(details.len(), 2, "{details:?}");
+    assert!(
+        details.contains(&("observability.grafana_url", url_change.as_str())),
+        "{details:?}"
+    );
+    assert!(
+        details.contains(&(
+            "observability.grafana_mcp_dashboard_uid",
+            "observability.grafana_mcp_dashboard_uid changed from not set to team-mcp"
+        )),
+        "{details:?}"
+    );
+}
+
+#[tokio::test]
+async fn put_rejects_an_invalid_grafana_link_and_keeps_the_stored_one() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (state, _) = seeded_state(tmp.path()).await;
+    let Json(mut payload) = get_settings(State(state.clone())).await.expect("get");
+    payload.observability = Some(grafana_link(GRAFANA, ""));
+    let _ = put_settings(State(state.clone()), Json(payload))
+        .await
+        .expect("put");
+
+    for (bad, field) in [
+        (
+            grafana_link("https://admin:secret@grafana.example.com", ""),
+            "grafana_url",
+        ),
+        (grafana_link("grafana.example.com", ""), "grafana_url"),
+        (
+            grafana_link("https://grafana.example.com/?orgId=1", ""),
+            "grafana_url",
+        ),
+        (
+            grafana_link(GRAFANA, "../admin"),
+            "grafana_mcp_dashboard_uid",
+        ),
+    ] {
+        let Json(mut payload) = get_settings(State(state.clone())).await.expect("get");
+        payload.observability = Some(bad.clone());
+        let err = put_settings(State(state.clone()), Json(payload))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{bad:?} must be rejected"));
+        let AppError::BadRequest(msg) = err else {
+            panic!("expected 400 for {bad:?}");
+        };
+        assert!(msg.contains(&format!("observability.{field}: ")), "{msg}");
+        assert!(!msg.contains("secret"), "{msg}");
+    }
+    assert_eq!(
+        load_settings_from_db(&state).await.observability,
+        Some(grafana_link(GRAFANA, ""))
     );
 }
 

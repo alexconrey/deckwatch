@@ -15,9 +15,7 @@ use crate::outbound::{
     display_origin, Endpoint, EndpointBinding, EndpointId, EndpointPolicy, EndpointSettings,
 };
 use crate::state::AppState;
-use crate::telemetry::endpoints::{
-    EndpointField, ObservabilitySettings, Plan, Signal, SignalStatus,
-};
+use crate::telemetry::endpoints::{ObservabilitySettings, Plan, Signal, SignalStatus};
 
 const SETTINGS_KEY: &str = "settings";
 const DB_SETTINGS_KEY: &str = "main";
@@ -66,7 +64,8 @@ pub struct DeckwatchSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracing: Option<TracingSettings>,
     /// Where deckwatch sends its own traces, log lines and metrics over
-    /// OTLP/HTTP (Settings → Observability). Read at startup, so a change
+    /// OTLP/HTTP, and the Grafana the MCP activity page links to (Settings →
+    /// Observability). The endpoints are read at startup, so a change
     /// applies at the next restart, and an `OTEL_EXPORTER_OTLP_*ENDPOINT`
     /// variable wins, per signal (`crate::telemetry::endpoints`). GET always
     /// returns the object; a PUT that omits it keeps the stored value.
@@ -953,14 +952,14 @@ pub async fn put_settings(
             &state.db,
             "update",
             "settings",
-            change.field.setting(),
+            change.setting,
             "",
             &change.describe(),
             "",
         )
         .await
         {
-            tracing::warn!(error = %e, "failed to write audit log for OTLP endpoint change");
+            tracing::warn!(error = %e, "failed to write audit log for observability setting change");
         }
     }
 
@@ -1013,14 +1012,18 @@ pub async fn put_settings(
     Ok(Json(result))
 }
 
-/// One OTLP endpoint changed by a settings PUT.
+/// One setting of the `observability` block changed by a settings PUT: an
+/// OTLP endpoint or the Grafana link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservabilityChange {
-    pub field: EndpointField,
+    /// The setting's name, such as `observability.otlp_endpoint`.
+    pub setting: &'static str,
     /// Stored value before ("" = not set).
     pub from: String,
     /// Stored value after ("" = not set).
     pub to: String,
+    /// deckwatch reads the setting when it starts (the OTLP endpoints).
+    pub on_restart: bool,
 }
 
 impl ObservabilityChange {
@@ -1033,17 +1036,22 @@ impl ObservabilityChange {
                 v.to_string()
             }
         };
-        format!(
-            "{} changed from {} to {}; deckwatch's own telemetry uses it after a restart",
-            self.field.setting(),
+        let changed = format!(
+            "{} changed from {} to {}",
+            self.setting,
             show(&self.from),
             show(&self.to)
-        )
+        );
+        if self.on_restart {
+            format!("{changed}; deckwatch's own telemetry uses it after a restart")
+        } else {
+            changed
+        }
     }
 }
 
 /// Validate and normalize `incoming.observability` against `stored`. A
-/// missing block keeps the stored one. Returns the endpoints that changed.
+/// missing block keeps the stored one. Returns the settings that changed.
 pub fn apply_observability_update(
     incoming: &mut DeckwatchSettings,
     stored: &DeckwatchSettings,
@@ -1053,14 +1061,19 @@ pub fn apply_observability_update(
         None => before.clone(),
         Some(requested) => requested.validated().map_err(AppError::BadRequest)?,
     };
-    let changes = [EndpointField::Otlp, EndpointField::OtlpMetrics]
+    let changes = before
+        .fields()
         .into_iter()
-        .filter(|field| before.get(*field) != after.get(*field))
-        .map(|field| ObservabilityChange {
-            field,
-            from: before.get(field).to_string(),
-            to: after.get(field).to_string(),
-        })
+        .zip(after.fields())
+        .filter(|((_, from, _), (_, to, _))| from != to)
+        .map(
+            |((setting, from, on_restart), (_, to, _))| ObservabilityChange {
+                setting,
+                from: from.to_string(),
+                to: to.to_string(),
+                on_restart,
+            },
+        )
         .collect();
     incoming.observability = (!after.is_empty()).then_some(after);
     Ok(changes)

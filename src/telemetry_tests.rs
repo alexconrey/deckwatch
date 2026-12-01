@@ -1078,6 +1078,7 @@ async fn the_second_phase_exports_to_the_endpoints_in_settings() {
     let settings = ObservabilitySettings {
         otlp_endpoint: format!("http://{addr}/otlp/"),
         otlp_metrics_endpoint: String::new(),
+        ..Default::default()
     };
     telemetry.apply_settings_with(env(&[]), &settings);
     assert_eq!(
@@ -1146,6 +1147,7 @@ async fn the_environment_keeps_its_signals_in_the_second_phase() {
     let settings = ObservabilitySettings {
         otlp_endpoint: format!("http://{addr}/collector"),
         otlp_metrics_endpoint: format!("http://{addr}/api/v1/otlp/v1/metrics"),
+        ..Default::default()
     };
     telemetry.apply_settings_with(env(&vars), &settings);
     assert_eq!(telemetry.signals(), ALL);
@@ -1175,6 +1177,7 @@ fn signals_the_environment_turns_off_are_reported_as_running_nowhere() {
     let settings = ObservabilitySettings {
         otlp_endpoint: "http://otel-collector.observability:4318".to_string(),
         otlp_metrics_endpoint: String::new(),
+        ..Default::default()
     };
     // Nothing to attach, so no runtime is needed.
     telemetry.apply_settings_with(env(&[("OTEL_SDK_DISABLED", "true")]), &settings);

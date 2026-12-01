@@ -698,8 +698,8 @@ paths:
         Secrets come back masked on GET; masked values are restored from the
         stored copy. `credentials` and git token bindings are server-managed
         and ignored here. Omitting `endpoints`, `observability` or `tracing`
-        keeps the stored value. Every endpoint change, OTLP endpoints included,
-        is written to the audit log.
+        keeps the stored value. Every endpoint change, OTLP endpoints and the
+        Grafana link included, is written to the audit log.
 
         A plugin's masked `config` values are restored only while it runs the
         same code: when its `source` changes, or its `sha256` pin changes or is
@@ -712,7 +712,7 @@ paths:
             schema: { $ref: "#/components/schemas/DeckwatchSettings" }
       responses:
         "200": { description: Updated }
-        "400": { description: "Invalid endpoint or OTLP endpoint (scheme, userinfo, query, host) or AI provider region, or a masked plugin value that can't be restored" }
+        "400": { description: "Invalid endpoint, OTLP endpoint or Grafana URL (scheme, userinfo, query, host), Grafana dashboard uid or AI provider region, or a masked plugin value that can't be restored" }
 
   /api/settings/credentials:
     post:
@@ -1572,10 +1572,12 @@ components:
     ObservabilitySettings:
       type: object
       description: |
-        Where deckwatch exports its own telemetry over OTLP/HTTP; "" = not
-        set. http:// or https://, no userinfo, query or fragment, at most
-        2048 characters. Read at startup: a change applies after a restart.
-        An `OTEL_EXPORTER_OTLP_*ENDPOINT` variable wins, per signal.
+        Where deckwatch exports its own telemetry over OTLP/HTTP, and the
+        Grafana the MCP activity page links to; "" = not set. The URLs are
+        http:// or https://, without userinfo, query or fragment, at most
+        2048 characters. The OTLP endpoints are read at startup, so a change
+        applies after a restart, and an `OTEL_EXPORTER_OTLP_*ENDPOINT`
+        variable wins, per signal. The Grafana link applies at once.
       properties:
         otlp_endpoint:
           type: string
@@ -1585,6 +1587,16 @@ components:
           type: string
           description: Full URL of an OTLP metrics receiver, used as is.
           example: "http://prometheus.monitoring:9090/api/v1/otlp/v1/metrics"
+        grafana_url:
+          type: string
+          description: Base URL of the Grafana with deckwatch's dashboards; a trailing `/` is dropped. The MCP activity page links to `<grafana_url>/d/<grafana_mcp_dashboard_uid>`.
+          example: "https://grafana.example.com"
+        grafana_mcp_dashboard_uid:
+          type: string
+          maxLength: 40
+          pattern: "^[A-Za-z0-9_-]*$"
+          description: 'The uid of the MCP dashboard in that Grafana; "" = `deckwatch-mcp`, the uid of the bundled `dashboards/deckwatch-mcp.json`.'
+          example: deckwatch-mcp
 
     OtlpSignalExport:
       type: object
