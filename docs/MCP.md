@@ -384,31 +384,37 @@ whose `params._meta` has `io.modelcontextprotocol/protocolVersion` is a
   multi-cluster tools (`list_clusters`, `switch_cluster`,
   `get_active_cluster`) aren't offered: only the standalone mcp-k8s server
   serves them, and a deckwatch instance manages the cluster it runs in.
-- **Instructions:** the server instructions (the essential rules, mcp-k8s's
-  guidance, and your [MCP Tuning](#mcp-tuning--org-specific-guidance) global
-  guidance) are the same on both revisions: in the `initialize` result and in
-  the `server/discover` result.
+- **Instructions:** the server instructions are the same on both
+  revisions, in the `initialize` result and in the `server/discover` result:
+  deckwatch's rules, pointers to the [skills](#skills), your
+  [MCP Tuning](#mcp-tuning--org-specific-guidance) global guidance, guidance
+  for the Kubernetes tools, the plugins' MCP Tuning blocks, and the agent
+  feedback note when it's on. See [Steering](#steering).
 
 ### 2026-07-28
 
 | Method | Result | Caching hints |
 |---|---|---|
-| `server/discover` | `supportedVersions` (`2026-07-28`, `2025-11-25`), `capabilities` (`tools`, `prompts`, and an `extensions` object), `instructions` | `ttlMs: 60000`, `private` |
+| `server/discover` | `supportedVersions` (`2026-07-28`, `2025-11-25`), `capabilities` (`tools`, `prompts`, `resources`, and `extensions` with `io.modelcontextprotocol/skills: {"directoryRead": true}`), `instructions` | `ttlMs: 60000`, `private` |
 | `tools/list` | The same tools as on 2025-11-25 | `ttlMs: 60000`, `private` |
 | `tools/call` | A tool that runs and fails, or that a guardrail refuses, is a result with `isError: true` and the message as its text, so the agent sees why | none |
 | `prompts/list`, `prompts/get` | The two prompts | `prompts/list`: `ttlMs: 300000`, `public` |
+| `skills/list`, `skills/get`, `resources/directory/read` | The [Skills](#skills) extension: each skill's frontmatter and a manifest of its files (SHA-256 digests and sizes), and its directories | `ttlMs: 60000`, `private` |
+| `resources/list` | Each skill's `SKILL.md` (`skill://<skill>/SKILL.md`) | `ttlMs: 60000`, `private` |
+| `resources/read` | A skill's file, at `skill://<skill>/<path>` | `ttlMs: 60000`, `private` |
+| `resources/templates/list` | None | `ttlMs: 300000`, `public` |
 
 Every result has `resultType: "complete"` and deckwatch's name and version
 under `_meta["io.modelcontextprotocol/serverInfo"]`. `server/discover` and
 `tools/list` depend on the settings (the instructions, the guardrails and the
-MCP Tuning hints), so clients may reuse them for a minute and only for
-themselves; the prompts change only with deckwatch's version.
+MCP Tuning hints), and the skills on the plugins that are loaded, so clients
+may reuse them for a minute and only for themselves; the prompts change only
+with deckwatch's version.
 
 `initialize`, `ping`, `logging/setLevel`, `resources/subscribe`,
 `resources/unsubscribe` and `subscriptions/listen` don't exist in this
 revision: they're method not found, like any unknown method. Deckwatch sends
-no change notifications, and doesn't declare `resources`. No MCP extension is
-declared yet.
+no change notifications. Its only resources are the skills' files.
 
 **Errors:**
 
@@ -419,11 +425,13 @@ declared yet.
 | A missing, repeated, malformed or disagreeing `MCP-Protocol-Version`, `Mcp-Method` or `Mcp-Name` header | `-32020` `HeaderMismatch` | `400` |
 | Unknown method | `-32601` | `404` |
 | Unknown tool or prompt | `-32602` | `200` |
+| `skills/get` of an unknown skill, `resources/read` of a URI that names no skill file, `resources/directory/read` of a file | `-32602`, `data: {"uri": ...}` | `200` |
 
 **Headers:** every 2026-07-28 request carries `MCP-Protocol-Version` (equal
 to its `_meta` version) and `Mcp-Method` (equal to `method`); `tools/call`
-and `prompts/get` also carry `Mcp-Name` (`params.name`), plain or
-Base64-encoded (`=?base64?...?=`). Header names are case-insensitive, values
+and `prompts/get` also carry `Mcp-Name` (`params.name`), and
+`resources/read` carries it with `params.uri`, plain or Base64-encoded
+(`=?base64?...?=`). Header names are case-insensitive, values
 aren't. A proxy in front of deckwatch must pass these headers through.
 Deckwatch sends no CORS headers: non-browser clients and same-origin pages
 can send them, and a request a browser marks as coming from another site is
@@ -492,6 +500,93 @@ curl -X POST http://localhost:8080/mcp \
   -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_pod_logs","arguments":{"namespace":"default","pod_name":"my-pod","tail_lines":50}}}'
 ```
 
+## Skills
+
+Deckwatch serves [Agent Skills](https://agentskills.io/specification):
+step-by-step workflows that an agent loads only when a task calls for one.
+They're served over MCP with the
+[Skills extension](https://modelcontextprotocol.io/extensions/skills/overview)
+(`io.modelcontextprotocol/skills`), part of protocol revision 2026-07-28.
+Clients on 2025-11-25 don't see them, and get the same rules in the server
+instructions.
+
+### Built-in skills
+
+| Skill | Use it when |
+|---|---|
+| `deploy-app` | Deploying a new application: the application and its Deployment from a template, a Service or an Ingress from deckwatch's ingress templates, GitOps from an HTTPS repository, Secrets in the application's own namespace |
+| `app-status` | A health check of an application: its workloads and pods, recent events, builds, plugin health, ingress reachability and resource use |
+| `troubleshoot-app` | An application is failing: its workloads, builds or plugins (their events, and the Problems view). Read-only, ending in a root cause and a proposed fix |
+| `gitops-builds` | Setting up GitOps, triggering and watching builds, reading build logs, fixing common build failures |
+| `safe-rollout` | Changing a running workload (image, environment, configuration, resources, probes) with a pre-flight check, a watched rollout and a rollback plan. It comes with mcp-k8s |
+
+The skills name only tools deckwatch serves, and grant nothing: every call
+still goes through the [guardrails](#guardrails), the namespace allowlist and
+the [audit log](#audit-log). deckwatch's own skills are in the repository's
+top-level `skills/` directory, embedded at build time.
+
+### How clients see them
+
+- `server/discover` declares `resources` and the extension, with
+  `directoryRead: true`.
+- `skills/list` returns each skill's frontmatter and a manifest of its files
+  with their SHA-256 digests and sizes; `skills/get` returns one skill by the
+  URI of its `SKILL.md`. Clients read the files with `resources/read`, at
+  `skill://<skill>/<path>` (for example `skill://deploy-app/SKILL.md`), and
+  list a skill's directories with `resources/directory/read`.
+  `resources/list` lists each skill's `SKILL.md`.
+- Clients check every file against the manifest, and an approval of a skill
+  covers its exact files: a changed skill asks for approval again.
+- Claude Code (v2.1.331 or later, in interactive sessions) shows them as
+  `<server>:<skill>`: `deckwatch:deploy-app` for a server you added as
+  `deckwatch`. Team and Enterprise organizations turn MCP skills on in their
+  admin settings.
+
+### Plugin skills
+
+A plugin can ship skills of its own in `metadata()` (deckwatch-plugin-sdk
+0.10.2; see [Agent Skills in PLUGINS.md](PLUGINS.md#agent-skills)), for
+example a provisioning workflow. Deckwatch serves them only while the plugin
+is enabled and loaded:
+
+- They appear as soon as the plugin loads, and go away when it's disabled,
+  removed or reloaded without them.
+- Each skill's name starts with the plugin's `metadata.name` and `-` (for
+  example `vault-opt-in` for the `vault` plugin), whatever name the plugin is
+  configured under.
+- Deckwatch checks them when the plugin loads. A skill it can't serve is left
+  out with a warning event on the plugin (the Problems view, the plugin's
+  status, and the response of `enable_plugin`): `plugin.output_invalid` for
+  a malformed entry or one that breaks the rules (the name prefix, the
+  frontmatter, paths, 100 KB per file, 400 KB per skill, 1 MB for all of a
+  plugin's skills), and `plugin.policy_rejected` for the name of a built-in
+  skill. The rest of the plugin's metadata, and its other skills, still load.
+- Names are unique: a built-in skill wins over a plugin's, and when two
+  plugins, or two configured instances of one plugin, send the same name,
+  the first in the settings order is served. The other is logged as a
+  warning.
+- At most 100 skills are served in all, built-in ones included, which is
+  about what MCP clients show per server. The rest are logged as a warning.
+
+### Steering
+
+The server instructions, which every client gets, keep deckwatch's rules
+(check metrics before raising limits, HTTPS for GitOps, Secrets are
+namespace-scoped, no hand-made IRSA annotations) and point at the matching
+skill: `deploy-app` before deploying or exposing an application, `app-status`
+for a health check of an application, and so on. A few tool
+descriptions do the same: `create_application` and `create_ingress` point at
+`deploy-app`, `get_application` at `app-status` and `troubleshoot-app`,
+`set_gitops` and `trigger_build` at `gitops-builds`, and `update_deployment`
+at `safe-rollout`.
+
+Clients may cut long instructions: Claude Code keeps the first 2,048
+characters of each server's instructions by default. Deckwatch's rules and
+the skill pointers come first and take about 1,100 characters; then come
+your global guidance, the Kubernetes tool guidance and the plugins' blocks.
+Keep the global guidance short, or put it in the per-group hints, which go
+into tool descriptions.
+
 ## Troubleshooting
 
 ### "Connection refused"
@@ -533,6 +628,29 @@ tools don't appear, try removing and re-adding:
 claude mcp remove deckwatch-local
 claude mcp add --transport http deckwatch-local http://localhost:8080/mcp
 ```
+
+### Skills don't show up
+
+- [Skills](#skills) are part of protocol revision 2026-07-28: the client must
+  speak it and support the Skills extension. In Claude Code that's v2.1.331
+  or later, in an interactive session; Team and Enterprise organizations turn
+  MCP skills on in their admin settings. The rules in the server
+  instructions apply either way.
+- Check what deckwatch serves:
+
+  ```bash
+  curl -X POST http://localhost:8080/mcp \
+    -H 'Content-Type: application/json' \
+    -H 'MCP-Protocol-Version: 2026-07-28' \
+    -H 'Mcp-Method: skills/list' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"skills/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+  ```
+
+- A plugin's skill is missing: the plugin must be enabled and loaded
+  (`list_plugins`). Look for `plugin.output_invalid` and
+  `plugin.policy_rejected` warnings on the plugin, in the Problems view or in
+  the response of `enable_plugin`. A name another plugin already serves, and
+  skills over the limit of 100, are logged as warnings.
 
 ### 404 from DRA, VolumeAttributesClass or other alpha/beta tools
 
@@ -766,7 +884,7 @@ The same page holds the Kubernetes tool [guardrails](#guardrails).
 
 | Group | When it fires |
 |---|---|
-| Global | Every MCP client (the server instructions: the `initialize` and `server/discover` results) |
+| Global | Every MCP client (the server instructions: the `initialize` and `server/discover` results, after deckwatch's rules and skill pointers; see [Steering](#steering)) |
 | Namespaces | Namespace creation, listing, application creation |
 | Deployments | Deployment CRUD, scaling, restarts |
 | Applications | Application creation, listing, restarts, scaling, templates |

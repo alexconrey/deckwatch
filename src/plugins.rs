@@ -48,9 +48,10 @@ use crate::state::AppState;
 
 pub use deckwatch_plugin_sdk::{
     ConfigField, ConfigFieldType, EnvVarSpec, EventSeverity, KubernetesObjectRef, McpTuningField,
-    PluginContext, PluginEvent, PluginMetadata, PluginResource, PluginResult, ProvisioningStatus,
-    ResourceDeprovisionRequest, ResourceDeprovisionResult, ResourceProvisionRequest,
-    ResourceProvisionResult, SidecarSpec, VolumeMountSpec, VolumeSpec, WantsServiceAccount,
+    PluginContext, PluginEvent, PluginMetadata, PluginResource, PluginResult, PluginSkill,
+    ProvisioningStatus, ResourceDeprovisionRequest, ResourceDeprovisionResult,
+    ResourceProvisionRequest, ResourceProvisionResult, SidecarSpec, VolumeMountSpec, VolumeSpec,
+    WantsServiceAccount,
 };
 
 // ── Annotation key prefixes ───────────────────────────────────────────────────
@@ -547,6 +548,19 @@ async fn load_plugin(
             metadata.name = cfg.name.clone();
         }
         plugin.metadata = metadata;
+    }
+
+    // Keep only the skills deckwatch can serve; each one it can't is a
+    // warning. They're served while the plugin stays loaded.
+    let (skills, skill_events) = crate::handlers::mcp_skills::check_plugin_skills(
+        &plugin.metadata.name,
+        std::mem::take(&mut plugin.metadata.skills),
+        &meta.scrubber,
+    );
+    plugin.metadata.skills = skills;
+    if !skill_events.is_empty() {
+        telemetry.log_events(&cfg.name, Export::Metadata.as_str(), &skill_events);
+        events.extend(skill_events);
     }
 
     // Enforce min_deckwatch_version before accepting the plugin.
@@ -1616,6 +1630,10 @@ impl<T> CallOutcome<T> {
 /// A plugin result type the funnel can parse, with its legacy plain-string
 /// notices.
 pub trait PluginOutput: serde::de::DeserializeOwned + Default {
+    /// Whether the output has `skills` ([`PluginMetadata`]), which
+    /// [`parse_output`] reads one entry at a time.
+    const HAS_SKILLS: bool = false;
+
     fn legacy(&self) -> LegacyNotices<'_> {
         LegacyNotices::default()
     }
@@ -1651,7 +1669,9 @@ impl PluginOutput for ResourceDeprovisionResult {
     }
 }
 
-impl PluginOutput for PluginMetadata {}
+impl PluginOutput for PluginMetadata {
+    const HAS_SKILLS: bool = true;
+}
 
 /// Open the span for one plugin call. Span names must be literals, hence
 /// one arm per export.
@@ -1938,16 +1958,25 @@ struct ParsedOutput<T> {
     events: Vec<PluginEvent>,
     /// One message per event that didn't parse, with its path.
     bad_events: Vec<String>,
+    /// One message per `skills` entry that didn't parse, with its path.
+    bad_skills: Vec<String>,
 }
 
-/// Parse a plugin's JSON output. `events` are read one by one, so a single
-/// malformed event costs only itself; any other problem fails the whole
-/// output with the serde path of the offending field.
-fn parse_output<T: serde::de::DeserializeOwned>(raw: &str) -> Result<ParsedOutput<T>, String> {
+/// Parse a plugin's JSON output. `events`, and a metadata's `skills`, are
+/// read one by one, so a single malformed entry costs only itself; any other
+/// problem fails the whole output with the serde path of the offending field.
+fn parse_output<T: PluginOutput>(raw: &str) -> Result<ParsedOutput<T>, String> {
     let mut value: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("not valid JSON ({e})"))?;
     let mut events = Vec::new();
     let mut bad_events = Vec::new();
+    let mut bad_skills = Vec::new();
+    if T::HAS_SKILLS {
+        if let Some(obj) = value.as_object_mut() {
+            let kept = keep_parsable_skills(obj.remove("skills"), &mut bad_skills);
+            obj.insert("skills".to_string(), serde_json::Value::Array(kept));
+        }
+    }
     if let Some(obj) = value.as_object_mut() {
         match obj.remove("events") {
             None | Some(serde_json::Value::Null) => {}
@@ -1988,7 +2017,50 @@ fn parse_output<T: serde::de::DeserializeOwned>(raw: &str) -> Result<ParsedOutpu
         result,
         events,
         bad_events,
+        bad_skills,
     })
+}
+
+/// The entries of a metadata's `skills` that parse as a [`PluginSkill`], at
+/// most `mcp_skills::MAX_PLUGIN_ENTRIES`; a message for each one that
+/// doesn't, so one malformed skill never costs the plugin its metadata.
+/// Whether a parsed skill can be served is checked when the plugin loads
+/// (`mcp_skills::check_plugin_skills`).
+fn keep_parsable_skills(
+    skills: Option<serde_json::Value>,
+    bad: &mut Vec<String>,
+) -> Vec<serde_json::Value> {
+    use crate::handlers::mcp_skills::MAX_PLUGIN_ENTRIES;
+    let items = match skills {
+        None | Some(serde_json::Value::Null) => return Vec::new(),
+        Some(serde_json::Value::Array(items)) => items,
+        Some(_) => {
+            bad.push("skills: expected an array".to_string());
+            return Vec::new();
+        }
+    };
+    let total = items.len();
+    let mut kept = Vec::new();
+    for (i, item) in items.into_iter().enumerate().take(MAX_PLUGIN_ENTRIES) {
+        match serde_path_to_error::deserialize::<_, PluginSkill>(&item) {
+            Ok(_) => kept.push(item),
+            Err(e) => {
+                let path = e.path().to_string();
+                let at = if path == "." {
+                    format!("skills[{i}]")
+                } else {
+                    format!("skills[{i}].{path}")
+                };
+                bad.push(format!("{at}: {}", e.inner()));
+            }
+        }
+    }
+    if total > MAX_PLUGIN_ENTRIES {
+        bad.push(format!(
+            "skills: {total} skills; only the first {MAX_PLUGIN_ENTRIES} are read"
+        ));
+    }
+    kept
 }
 
 /// Call one export of `plugin` through the funnel. `optional` exports
@@ -2057,6 +2129,14 @@ fn call_export<T: PluginOutput>(
                                 EventSeverity::Warning,
                                 codes::OUTPUT_INVALID,
                                 format!("ignored a malformed event: {bad}"),
+                                &scrubber,
+                            ));
+                        }
+                        for bad in parsed.bad_skills {
+                            host.push(host_event(
+                                EventSeverity::Warning,
+                                codes::OUTPUT_INVALID,
+                                format!("ignored a malformed skill: {bad}"),
                                 &scrubber,
                             ));
                         }

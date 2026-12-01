@@ -52,6 +52,9 @@ RUN cargo build --release --locked && rm -rf src
 COPY src/ src/
 COPY docs/ docs/
 COPY openapi/ openapi/
+# deckwatch's built-in Agent Skills, embedded into the binary
+# (src/handlers/mcp_skills.rs).
+COPY skills/ skills/
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked
 
 FROM gcr.io/distroless/cc-debian12

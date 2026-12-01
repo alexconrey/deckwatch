@@ -39,6 +39,7 @@ Deckwatch supports external plugins — compiled WASM binaries hosted in Git rep
 | Plugin networking (`allowed_hosts`) | Shipped | Controls which URLs the plugin can reach via extism HTTP host function |
 | Plugin config injection (`config` + `inherit_env_keys`) | Shipped | Static config map + live env var passthrough for rotated credentials |
 | MCP resource-scoped hints | Shipped | Per-group org guidance injected into tool descriptions at `tools/list` time |
+| Agent Skills | Shipped (SDK v0.10.2) | `metadata()` returns `skills`; deckwatch serves them to AI agents over MCP while the plugin is enabled. See [Agent Skills](#agent-skills) |
 | ServiceAccount management UI | Planned | Create/manage ServiceAccounts from the deckwatch UI, not just via plugins |
 | deckwatch UI for plugin management | Shipped | Settings → Plugins |
 
@@ -428,34 +429,51 @@ deckwatch reads plugin output with the SDK's own types, at the version pinned in
 ### Minimal plugin
 
 ```rust
-use deckwatch_plugin_sdk::{EnvVarSpec, PluginContext, PluginResult};
+use deckwatch_plugin_sdk::{EnvVarSpec, PluginContext, PluginMetadata, PluginResult};
 use extism_pdk::*;
+
+#[plugin_fn]
+pub fn metadata() -> FnResult<Json<PluginMetadata>> {
+    Ok(Json(PluginMetadata {
+        name: "vault".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        description: "Injects VAULT_ADDR into opted-in deployments".into(),
+        ..Default::default()
+    }))
+}
 
 #[plugin_fn]
 pub fn apply(Json(ctx): Json<PluginContext>) -> FnResult<Json<PluginResult>> {
     let mut result = PluginResult::default();
 
-    if ctx.annotations.get("myorg.io/vault").map(|v| v == "enabled").unwrap_or(false) {
-        result.env_vars.push(EnvVarSpec {
-            name: "VAULT_ADDR".into(),
-            value: "https://vault.myorg.internal:8200".into(),
-        });
+    if ctx.annotations.get("myorg.io/vault").map(String::as_str) == Some("enabled") {
+        result
+            .env_vars
+            .push(EnvVarSpec::value("VAULT_ADDR", "https://vault.example.com:8200"));
     }
 
     Ok(Json(result))
 }
 ```
 
+`EnvVarSpec::secret_key_ref` and `EnvVarSpec::config_map_key_ref` build a
+variable that reads a Secret or ConfigMap key instead.
+
 ### Required Cargo.toml settings
 
 ```toml
 [lib]
-crate-type = ["cdylib"]   # produces a WASM module; "rlib" can be added for tests
+crate-type = ["cdylib"]   # produces a WASM module
 
 [dependencies]
 extism-pdk = "1"
-deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.1.0" }
+deckwatch-plugin-sdk = { git = "https://github.com/alexconrey/deckwatch-plugin-sdk", tag = "v0.10.2" }
 ```
+
+Pin the SDK with a `tag`. Keep `crate-type = ["cdylib"]` on its own: with
+`"rlib"` added, `cargo test` on the host fails to link, unless every
+`#[plugin_fn]` is also marked `#[cfg(target_arch = "wasm32")]`. Unit-test the
+logic in plain functions instead (the SDK's README shows how).
 
 ### Required `.cargo/config.toml`
 
@@ -474,6 +492,124 @@ cargo build --release --target wasm32-unknown-unknown
 ### Example repo
 
 [alexconrey/deckwatch-plugin-example](https://github.com/alexconrey/deckwatch-plugin-example) is a reference implementation with both env var and sidecar injection, unit tests, and a GitHub Actions release workflow.
+
+---
+
+## Agent Skills
+
+A plugin can contribute [Agent Skills](https://agentskills.io/specification)
+(SDK v0.10.2): step-by-step instructions an AI agent loads when a task calls
+for them, such as the plugin's provisioning workflow. Deckwatch serves them
+over MCP, next to its own skills, only while the plugin is enabled and loaded
+(see [Skills in MCP.md](MCP.md#skills)), so installations without the plugin
+never see them.
+
+### Writing a skill
+
+Give each skill its own directory in the plugin crate. **The name starts
+with the plugin's `metadata.name` and `-`** (`vault-opt-in` for the `vault`
+plugin): that's the plugin's own name, not the name it's configured under in
+deckwatch's settings, which can differ from one installation to the next.
+
+```text
+my-deckwatch-plugin/
+├── Cargo.toml
+├── skills/
+│   └── vault-opt-in/
+│       ├── SKILL.md
+│       └── references/
+│           └── annotations.md
+└── src/
+    └── lib.rs
+```
+
+`SKILL.md` starts with YAML frontmatter: `name`, equal to the directory name,
+and a `description` that says what the skill does and when to use it, which
+is all an agent sees before it loads the skill.
+
+```markdown
+---
+name: vault-opt-in
+description: Opt a Deployment in to the vault plugin, which adds VAULT_ADDR to its first container. Use when an application needs Vault's address, or a Deployment is missing VAULT_ADDR.
+---
+
+# Opt a Deployment in to Vault
+
+Add the annotation `myorg.io/vault: "enabled"` to the Deployment's
+`metadata.annotations`. Details: [references/annotations.md](references/annotations.md).
+```
+
+Return the skills from `metadata()` with `include_skill!`, which embeds the
+files when the plugin is built (list every file besides `SKILL.md`), and
+check them in a test with `validate_skills()`:
+
+```rust
+use deckwatch_plugin_sdk::{include_skill, PluginMetadata};
+use extism_pdk::*;
+
+#[plugin_fn]
+pub fn metadata() -> FnResult<Json<PluginMetadata>> {
+    Ok(Json(metadata_inner()))
+}
+
+fn metadata_inner() -> PluginMetadata {
+    PluginMetadata {
+        name: "vault".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        skills: vec![include_skill!(
+            "skills/vault-opt-in",
+            ["references/annotations.md"]
+        )],
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skills_are_valid() {
+        assert_eq!(metadata_inner().validate_skills(), Ok(()));
+    }
+}
+```
+
+### The rules
+
+`validate_skills()` checks the rules deckwatch applies when the plugin
+loads:
+
+- the name: lowercase letters, digits and single hyphens, at most 64
+  characters, starting with `<metadata.name>-`, and unique among the
+  plugin's skills;
+- a `SKILL.md` at the root, with `name` and `description` (at most 1,024
+  characters) in its frontmatter;
+- text files only, at relative paths inside the skill (no `..`, no hidden
+  files), at most 512 files;
+- at most 100 KB per file, 400 KB per skill, and 1 MB for all of a plugin's
+  skills, which `metadata()` returns inline.
+
+Deckwatch also parses the frontmatter as YAML (the SDK's check reads only
+`name`, `description` and `compatibility`), so keep it to plain strings.
+
+### What deckwatch does with them
+
+- Each entry of `skills` is read on its own: a malformed one is dropped with
+  a `plugin.output_invalid` warning, and the rest of `metadata()` (config
+  schema, resources, other skills) still loads.
+- A skill that breaks a rule is left out with a `plugin.output_invalid`
+  warning naming every rule it breaks; one named like a built-in skill
+  (a plugin named `deploy` sending `deploy-app`) with `plugin.policy_rejected`.
+  The warnings show on the plugin's status, in the Problems view, and in the
+  MCP `enable_plugin` response.
+- Served at `skill://<name>/SKILL.md` and `skill://<name>/<path>`, with
+  digests of the exact bytes the plugin sent.
+- Built-in skills win a name clash; between plugins, or two configured
+  instances of one plugin, the first in the settings order wins. At most 100
+  skills are served in all.
+- A plugin's skills go away when it's disabled or removed, and change when
+  it's reloaded with a new binary.
 
 ---
 
