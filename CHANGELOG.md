@@ -23,7 +23,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   watcher stops making progress, so Kubernetes restarts the container.** The
   limit is `DECKWATCH_WATCHER_STALE_AFTER` seconds, 600 by default; set it
   with the chart's `extraEnv`, or to `0` to keep the old behaviour. The check
-  starts once the watcher does, so it doesn't affect startup. (#PRNUM)
+  starts once the watcher does, so it doesn't affect startup. (#446)
 - **A REST deployment update keeps the container's resources unless it sets
   them.** `PUT /api/namespaces/{ns}/deployments/{name}` used to remove the
   first container's CPU and memory requests and limits whenever the request
@@ -452,13 +452,13 @@ Changes merged since the last release are listed under `[Unreleased]`.
   the rest carry on. Before, one stuck call stopped all polling and build
   finalization, with nothing logged, until the pod restarted. The new
   `deckwatch_watcher_last_tick_timestamp_seconds` gauge shows when the
-  watcher last made progress. (#445, #PRNUM)
+  watcher last made progress. (#445, #446)
 - **Building the same commit again no longer fails to record the build.**
   The second build's history row hit `idx_builds_job_name`; now the
-  commit's row is reset to `building`. (#445, #PRNUM)
+  commit's row is reset to `building`. (#445, #446)
 - **A build replaced by a newer one for the same application is marked
   `superseded`** instead of staying `building` forever in the build
-  history. (#445, #PRNUM)
+  history. (#445, #446)
 - **Saving a Deployment's pod labels and annotations, or its node affinity,
   no longer removes its container's CPU and memory requests and limits.** The
   REST update replaced the first container's resources on every call, so a
