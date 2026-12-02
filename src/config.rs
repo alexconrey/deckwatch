@@ -176,6 +176,20 @@ pub struct Config {
         value_parser = parse_plugin_call_timeout
     )]
     pub plugin_call_timeout: Duration,
+
+    /// Whole seconds the GitOps watcher may go without making progress
+    /// before `/api/healthz` (the liveness probe) fails, so Kubernetes
+    /// restarts a wedged watcher. 0 turns the check off. A value shorter than
+    /// the watcher's longest stage time limit (plus a minute) is raised to
+    /// it. The check starts once the watcher does, not while deckwatch is
+    /// still starting up.
+    #[arg(
+        long,
+        env = "DECKWATCH_WATCHER_STALE_AFTER",
+        value_name = "SECONDS",
+        default_value_t = crate::watcher::DEFAULT_WATCHER_STALE_AFTER_SECS
+    )]
+    pub watcher_stale_after: u64,
 }
 
 /// Parse a plugin call time limit: whole seconds, 1 to

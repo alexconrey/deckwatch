@@ -61,74 +61,297 @@ pub fn get_oci_repository(dep: &Deployment) -> Option<&str> {
     get_ann(dep, "oci-repository").or_else(|| get_ann(dep, "ecr-repository"))
 }
 
+/// Time limits on the watcher's stages. One task runs every stage in turn,
+/// so a stage that never finishes (a request with no answer, a plugin that
+/// hangs) would otherwise stop all GitOps polling, build monitoring and
+/// reconciliation for good (#445). The limits are well above what a healthy
+/// stage takes: they exist to end a wedged stage, not to hurry a slow one.
+/// A stage that hits its limit is logged and skipped for this cycle; the next
+/// stage and the next cycle run as usual.
+pub(crate) mod stage_limits {
+    use std::time::Duration;
+
+    /// One gitops config's check (git HEAD, changed files, build kickoff)
+    /// inside `poll_cycle`. Each git request already has its own timeouts
+    /// (`outbound::Purpose::Git`); this bounds the check as a whole.
+    pub const GIT_CHECK: Duration = Duration::from_secs(120);
+    /// All of `poll_cycle`. Each config is bounded by [`GIT_CHECK`].
+    pub const POLL_CYCLE: Duration = Duration::from_secs(600);
+    pub const MONITOR_BUILDS: Duration = Duration::from_secs(180);
+    pub const OTEL_INJECTION: Duration = Duration::from_secs(180);
+    pub const RESOURCE_GAUGES: Duration = Duration::from_secs(120);
+    /// The least time the plugin reconcilers get; see [`plugin_stage`].
+    pub const PLUGIN_STAGE_MIN: Duration = Duration::from_secs(300);
+
+    /// The limit on a stage that calls plugins (`reconcile_application_plugins`,
+    /// `reconcile_pending_resources`): at least [`PLUGIN_STAGE_MIN`], and
+    /// room for several calls that each run up to the plugin call time limit
+    /// (`DECKWATCH_PLUGIN_CALL_TIMEOUT`), so raising that limit doesn't get
+    /// the stage cut short.
+    pub fn plugin_stage(call_timeout: Option<Duration>) -> Duration {
+        call_timeout
+            .map(|t| t.saturating_mul(5))
+            .unwrap_or_default()
+            .max(PLUGIN_STAGE_MIN)
+    }
+
+    /// The longest the watcher can go between two heartbeats while it is
+    /// working normally: the longest single stage, since it beats after each
+    /// stage and after each config's git check. (`POLL_CYCLE` isn't counted:
+    /// `poll_cycle` beats after every config.)
+    pub fn longest_between_beats(call_timeout: Option<Duration>) -> Duration {
+        [
+            GIT_CHECK,
+            MONITOR_BUILDS,
+            OTEL_INJECTION,
+            RESOURCE_GAUGES,
+            plugin_stage(call_timeout),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or_default()
+    }
+}
+
+/// When the watcher last made progress, for `/api/healthz` (the liveness
+/// probe) and the `deckwatch_watcher_last_tick_timestamp_seconds` gauge.
+///
+/// The watcher beats when it starts and after every stage and every gitops
+/// config it checks. Stage time limits ([`stage_limits`]) end any stage that
+/// waits too long, so the heartbeat only goes stale if the watcher is stuck
+/// somewhere a time limit can't reach (blocking code, a dead task). Then
+/// `/api/healthz` fails and Kubernetes restarts the container.
+pub struct Heartbeat {
+    /// Unix seconds of the last beat; 0 until the watcher starts.
+    last: std::sync::atomic::AtomicI64,
+    /// Seconds without a beat after which the watcher counts as stuck; 0
+    /// turns the check off.
+    stale_after: std::sync::atomic::AtomicU64,
+}
+
+/// What [`Heartbeat::check`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatcherHealth {
+    /// The watcher hasn't started yet (deckwatch is still starting up).
+    NotStarted,
+    /// The staleness check is off (`DECKWATCH_WATCHER_STALE_AFTER=0`).
+    Unchecked,
+    /// The watcher beat `age_secs` ago, within the limit.
+    Healthy { age_secs: i64 },
+    /// The watcher hasn't beaten for `age_secs`, more than `limit_secs`.
+    Stale { age_secs: i64, limit_secs: u64 },
+}
+
+impl WatcherHealth {
+    pub fn is_stale(self) -> bool {
+        matches!(self, WatcherHealth::Stale { .. })
+    }
+}
+
+/// The default for `DECKWATCH_WATCHER_STALE_AFTER`, in seconds.
+pub const DEFAULT_WATCHER_STALE_AFTER_SECS: u64 = 600;
+
+impl Heartbeat {
+    pub const fn new(stale_after_secs: u64) -> Self {
+        Self {
+            last: std::sync::atomic::AtomicI64::new(0),
+            stale_after: std::sync::atomic::AtomicU64::new(stale_after_secs),
+        }
+    }
+
+    /// Record progress now.
+    pub fn beat(&self) {
+        self.beat_at(now_utc().timestamp());
+    }
+
+    pub fn beat_at(&self, unix_secs: i64) {
+        self.last
+            .store(unix_secs, std::sync::atomic::Ordering::Relaxed);
+        metrics::set_watcher_last_tick(unix_secs as f64);
+    }
+
+    /// Unix seconds of the last beat; 0 if the watcher hasn't started.
+    pub fn last_beat(&self) -> i64 {
+        self.last.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn stale_after_secs(&self) -> u64 {
+        self.stale_after.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_stale_after(&self, limit: std::time::Duration) {
+        self.stale_after
+            .store(limit.as_secs(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Raise the staleness limit to at least `floor`, unless the check is
+    /// off: a limit below the longest stage would restart a watcher that is
+    /// only busy. Returns the limit now in force.
+    pub fn raise_stale_after_to(&self, floor: std::time::Duration) -> u64 {
+        let current = self.stale_after_secs();
+        if current == 0 || current >= floor.as_secs() {
+            return current;
+        }
+        tracing::info!(
+            configured_secs = current,
+            effective_secs = floor.as_secs(),
+            "DECKWATCH_WATCHER_STALE_AFTER is shorter than the longest watcher stage allows; using the stage limit plus a minute"
+        );
+        self.set_stale_after(floor);
+        floor.as_secs()
+    }
+
+    pub fn check(&self, now_unix_secs: i64) -> WatcherHealth {
+        let last = self.last_beat();
+        if last == 0 {
+            return WatcherHealth::NotStarted;
+        }
+        let limit_secs = self.stale_after_secs();
+        if limit_secs == 0 {
+            return WatcherHealth::Unchecked;
+        }
+        let age_secs = (now_unix_secs - last).max(0);
+        if age_secs as u64 > limit_secs {
+            WatcherHealth::Stale {
+                age_secs,
+                limit_secs,
+            }
+        } else {
+            WatcherHealth::Healthy { age_secs }
+        }
+    }
+}
+
+static HEARTBEAT: Heartbeat = Heartbeat::new(DEFAULT_WATCHER_STALE_AFTER_SECS);
+
+/// The process's watcher heartbeat.
+pub fn heartbeat() -> &'static Heartbeat {
+    &HEARTBEAT
+}
+
 pub async fn run_poller(state: AppState) {
+    use stage_limits as limits;
+
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
     let mut pending_interval = tokio::time::interval(std::time::Duration::from_secs(30));
     let mut gauge_interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    // After a slow or timed-out stage, carry on at the normal cadence rather
+    // than firing every missed tick back to back.
+    for i in [&mut interval, &mut pending_interval, &mut gauge_interval] {
+        i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    }
     let outbound = crate::outbound::global();
     let git_http = outbound.client(crate::outbound::Purpose::Git);
     let registry_http = outbound.client(crate::outbound::Purpose::Registry);
     let mut plugin_field_sweep = PluginFieldSweep::default();
     let mut otel_sweep = crate::otel_inject::Sweep::default();
+    let call_timeout = state.plugin_telemetry.call_timeout();
+    let plugin_limit = limits::plugin_stage(call_timeout);
+
+    let heartbeat = heartbeat();
+    heartbeat.raise_stale_after_to(
+        limits::longest_between_beats(call_timeout) + std::time::Duration::from_secs(60),
+    );
+    heartbeat.beat();
 
     // Every phase runs under `guarded`: this one task does all GitOps
-    // polling, build monitoring and plugin reconciliation, so a panic in one
-    // phase is logged and skips that phase for this cycle instead of ending
-    // the task (its JoinHandle isn't watched).
+    // polling, build monitoring and plugin reconciliation, so a panic or a
+    // time-out in one phase is logged and skips that phase for this cycle
+    // instead of ending or wedging the task (its JoinHandle isn't watched).
+    // The heartbeat after each phase lets /api/healthz notice a wedged loop.
     loop {
         tokio::select! {
             _ = interval.tick() => {
                 let cycle_start = Instant::now();
 
-                if let Some(Err(e)) = guarded("poll_cycle", poll_cycle(&state, &git_http)).await {
+                if let Some(Err(e)) =
+                    guarded("poll_cycle", limits::POLL_CYCLE, poll_cycle(&state, &git_http)).await
+                {
                     tracing::error!(error = %e, "watcher poll cycle failed");
                 }
+                heartbeat.beat();
 
-                if let Some(Err(e)) =
-                    guarded("monitor_builds", monitor_builds(&state, &registry_http)).await
+                if let Some(Err(e)) = guarded(
+                    "monitor_builds",
+                    limits::MONITOR_BUILDS,
+                    monitor_builds(&state, &registry_http),
+                )
+                .await
                 {
                     tracing::error!(error = %e, "watcher build monitor failed");
                 }
+                heartbeat.beat();
 
                 guarded(
                     "reconcile_application_plugins",
+                    plugin_limit,
                     reconcile_application_plugins(&state, &mut plugin_field_sweep),
                 )
                 .await;
+                heartbeat.beat();
 
                 guarded(
                     "reconcile_otel_injection",
+                    limits::OTEL_INJECTION,
                     crate::otel_inject::reconcile(&state, &mut otel_sweep),
                 )
                 .await;
+                heartbeat.beat();
 
                 metrics::record_gitops_poll_duration(cycle_start.elapsed().as_secs_f64());
             }
             _ = pending_interval.tick() => {
-                guarded("reconcile_pending_resources", reconcile_pending_resources(&state)).await;
+                guarded(
+                    "reconcile_pending_resources",
+                    plugin_limit,
+                    reconcile_pending_resources(&state),
+                )
+                .await;
+                heartbeat.beat();
             }
             _ = gauge_interval.tick() => {
                 // Update resource gauges on a slower cadence (best-effort; errors are
                 // logged, not fatal). Running this every 60 s instead of every 10 s
                 // cuts cluster-wide LIST calls by 6×.
-                guarded("update_resource_gauges", update_resource_gauges(&state)).await;
+                guarded(
+                    "update_resource_gauges",
+                    limits::RESOURCE_GAUGES,
+                    update_resource_gauges(&state),
+                )
+                .await;
+                heartbeat.beat();
             }
         }
     }
 }
 
-/// Run `fut`, one phase of a watcher cycle (or one deployment's git check).
-/// If it panics, log the panic as an error and return `None`, so the caller
-/// carries on with the next phase or cycle.
-async fn guarded<F: std::future::Future>(phase: &'static str, fut: F) -> Option<F::Output> {
+/// Run `fut`, one phase of a watcher cycle (or one deployment's git check),
+/// for at most `limit`. If it panics or runs out of time, log that as an
+/// error naming the phase and return `None`, so the caller carries on with
+/// the next phase or cycle. A timed-out phase is dropped at the await it was
+/// stuck on and starts over next cycle.
+async fn guarded<F: std::future::Future>(
+    phase: &'static str,
+    limit: std::time::Duration,
+    fut: F,
+) -> Option<F::Output> {
     use futures::FutureExt as _;
-    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-        Ok(output) => Some(output),
-        Err(panic) => {
+    let fut = std::panic::AssertUnwindSafe(fut).catch_unwind();
+    match tokio::time::timeout(limit, fut).await {
+        Ok(Ok(output)) => Some(output),
+        Ok(Err(panic)) => {
             tracing::error!(
                 phase,
                 panic = %panic_message(panic.as_ref()),
                 "watcher phase panicked; skipping it this cycle"
+            );
+            None
+        }
+        Err(_elapsed) => {
+            tracing::error!(
+                phase,
+                limit_secs = limit.as_secs_f64(),
+                "watcher phase timed out; skipping it this cycle"
             );
             None
         }
@@ -184,7 +407,9 @@ async fn poll_cycle(state: &AppState, http: &reqwest::Client) -> anyhow::Result<
         // Guarded per deployment too: one repository's bad response must not
         // stop the others from being polled.
         let check = check_and_build(state, http, ns, dep_name, config, &settings);
-        if let Some(Err(e)) = guarded("git_check", check).await {
+        let outcome = guarded("git_check", stage_limits::GIT_CHECK, check).await;
+        heartbeat().beat();
+        if let Some(Err(e)) = outcome {
             tracing::warn!(
                 deployment = %dep_name,
                 namespace = %ns,
@@ -334,26 +559,96 @@ async fn check_and_build(
     }
 
     // Persist the build in the builds table so history survives Job TTL cleanup.
+    if let Err(e) = record_build_started(
+        &state.db,
+        &config.application_id,
+        &job_name,
+        &remote_sha,
+        short_sha,
+        now,
+    )
+    .await
     {
-        let build_row = builds::ActiveModel {
-            id: Set(uuid::Uuid::new_v4().to_string()),
-            application_id: Set(config.application_id.clone()),
-            job_name: Set(job_name.clone()),
-            commit_sha: Set(remote_sha.clone()),
-            image_tag: Set(short_sha.to_string()),
-            status: Set("building".to_string()),
-            started_at: Set(Some(now)),
-            completed_at: Set(None),
-            error_message: Set(None),
-            build_log: Set(None),
-            created_at: Set(now),
-        };
-        if let Err(e) = builds::Entity::insert(build_row).exec(&state.db).await {
-            tracing::warn!(error = %e, "failed to insert build row into database");
-        }
+        tracing::warn!(error = %e, "failed to record build row in database");
     }
 
     Ok(())
+}
+
+/// Status of a `builds` row whose build was replaced by a newer one for the
+/// same application before it finished. Terminal: `monitor_builds` follows
+/// only `gitops_configs.last_build_job`, so nothing would ever finish it.
+pub const BUILD_STATUS_SUPERSEDED: &str = "superseded";
+
+/// Record in the `builds` table that `job_name` started building.
+///
+/// * Any other build of the application still `building` is marked
+///   [`BUILD_STATUS_SUPERSEDED`]: starting this build overwrites
+///   `gitops_configs.last_build_job`, so those rows would stay `building`
+///   for good.
+/// * The row for `job_name` is inserted, or reset if it exists. Job names
+///   come from the commit, so building the same commit again reuses the name,
+///   and a plain insert failed on `idx_builds_job_name`.
+///
+/// Returns how many rows were superseded.
+pub(crate) async fn record_build_started(
+    db: &sea_orm::DatabaseConnection,
+    application_id: &str,
+    job_name: &str,
+    commit_sha: &str,
+    image_tag: &str,
+    now: DateTimeUtc,
+) -> Result<u64, sea_orm::DbErr> {
+    use sea_orm::sea_query::{Expr, OnConflict};
+
+    let superseded = builds::Entity::update_many()
+        .col_expr(builds::Column::Status, Expr::value(BUILD_STATUS_SUPERSEDED))
+        .col_expr(builds::Column::CompletedAt, Expr::value(Some(now)))
+        .col_expr(
+            builds::Column::ErrorMessage,
+            Expr::value(Some(format!("superseded by {job_name}"))),
+        )
+        .filter(builds::Column::ApplicationId.eq(application_id))
+        .filter(builds::Column::Status.eq("building"))
+        .filter(builds::Column::JobName.ne(job_name))
+        .exec(db)
+        .await?
+        .rows_affected;
+
+    let row = builds::ActiveModel {
+        id: Set(uuid::Uuid::new_v4().to_string()),
+        application_id: Set(application_id.to_string()),
+        job_name: Set(job_name.to_string()),
+        commit_sha: Set(commit_sha.to_string()),
+        image_tag: Set(image_tag.to_string()),
+        status: Set("building".to_string()),
+        started_at: Set(Some(now)),
+        completed_at: Set(None),
+        error_message: Set(None),
+        build_log: Set(None),
+        created_at: Set(now),
+    };
+    // An existing row keeps its id and created_at; everything describing the
+    // run starts over.
+    builds::Entity::insert(row)
+        .on_conflict(
+            OnConflict::column(builds::Column::JobName)
+                .update_columns([
+                    builds::Column::ApplicationId,
+                    builds::Column::CommitSha,
+                    builds::Column::ImageTag,
+                    builds::Column::Status,
+                    builds::Column::StartedAt,
+                    builds::Column::CompletedAt,
+                    builds::Column::ErrorMessage,
+                    builds::Column::BuildLog,
+                ])
+                .to_owned(),
+        )
+        .exec(db)
+        .await?;
+
+    Ok(superseded)
 }
 
 /// Resolve the HTTP Basic auth username for git operations. If the user

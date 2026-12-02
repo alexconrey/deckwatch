@@ -71,11 +71,18 @@ resources:
 # whole seconds: 60 unless set, and from 1 to 3600. A call that runs longer
 # fails with plugin.timeout. deckwatch doesn't start with anything else, 0
 # and an empty value included.
+#
+# DECKWATCH_WATCHER_STALE_AFTER is how long, in whole seconds, the GitOps
+# watcher may go without making progress before /api/healthz fails (see the
+# probes below): 600 unless set; 0 turns the check off. A value shorter than
+# the watcher's longest stage time limit plus a minute is raised to it.
 extraEnv: []
 #   - name: TOKIO_WORKER_THREADS
 #     value: "4"
 #   - name: DECKWATCH_PLUGIN_CALL_TIMEOUT
 #     value: "120"
+#   - name: DECKWATCH_WATCHER_STALE_AFTER
+#     value: "900"
 
 # Probes for the deckwatch container. Each is a Kubernetes Probe object,
 # passed to the container unchanged. Helm merges your values into the
@@ -92,8 +99,10 @@ extraEnv: []
 # Without a startup probe, give livenessProbe an initialDelaySeconds that
 # covers startup.
 #
-# /api/healthz answers whenever the HTTP server is up; a liveness failure
-# restarts the container. /api/readyz also checks that deckwatch can reach
+# /api/healthz answers whenever the HTTP server is up and the GitOps watcher
+# has made progress within DECKWATCH_WATCHER_STALE_AFTER (it doesn't count
+# before the watcher starts); a liveness failure restarts the container, which
+# restarts a wedged watcher. /api/readyz also checks that deckwatch can reach
 # the Kubernetes API; a readiness failure takes the pod out of the Service
 # until it passes again. Both wait 5 s for an answer, rather than Kubernetes'
 # default of 1 s, so a few slow answers from a busy pod don't restart it or

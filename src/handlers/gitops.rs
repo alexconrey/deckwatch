@@ -688,24 +688,21 @@ pub async fn trigger_build(
         .await
         .map_err(|e| AppError::BadRequest(format!("db update error: {e}")))?;
 
-    // Persist the build in the builds table so history survives Job TTL cleanup.
+    // Persist the build in the builds table so history survives Job TTL
+    // cleanup. Re-triggering a commit reuses its job name, so this resets the
+    // existing row rather than inserting a duplicate, and it supersedes any
+    // other build of the application still marked building.
+    if let Err(e) = crate::watcher::record_build_started(
+        &state.db,
+        &app_id,
+        &job_name,
+        &remote_sha,
+        short_sha,
+        now,
+    )
+    .await
     {
-        let build_row = builds::ActiveModel {
-            id: sea_orm::ActiveValue::Set(uuid::Uuid::new_v4().to_string()),
-            application_id: sea_orm::ActiveValue::Set(app_id),
-            job_name: sea_orm::ActiveValue::Set(job_name.clone()),
-            commit_sha: sea_orm::ActiveValue::Set(remote_sha.clone()),
-            image_tag: sea_orm::ActiveValue::Set(short_sha.to_string()),
-            status: sea_orm::ActiveValue::Set("building".to_string()),
-            started_at: sea_orm::ActiveValue::Set(Some(now)),
-            completed_at: sea_orm::ActiveValue::Set(None),
-            error_message: sea_orm::ActiveValue::Set(None),
-            build_log: sea_orm::ActiveValue::Set(None),
-            created_at: sea_orm::ActiveValue::Set(now),
-        };
-        if let Err(e) = builds::Entity::insert(build_row).exec(&state.db).await {
-            tracing::warn!(error = %e, "failed to insert build row into database");
-        }
+        tracing::warn!(error = %e, "failed to record build row in database");
     }
 
     if let Err(e) = audit::log_action(

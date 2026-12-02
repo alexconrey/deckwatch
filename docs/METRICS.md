@@ -39,6 +39,7 @@ or `record_k8s_call` free function.
 | `deckwatch_ingresses_managed_total` | gauge | `namespace` | Ingresses visible to deckwatch, per namespace |
 | `deckwatch_gitops_builds_total` | counter | `namespace`, `status` | GitOps build completions |
 | `deckwatch_gitops_poll_duration_seconds` | histogram | `namespace` | Time spent polling git repos for changes |
+| `deckwatch_watcher_last_tick_timestamp_seconds` | gauge | (none) | Unix time the GitOps watcher last made progress; `time() - ` this is how long it has been stuck |
 | `deckwatch_audit_events_total` | counter | `action`, `resource_type` | Audit log events recorded |
 | `deckwatch_errors_total` | counter | `kind` | Application errors by category |
 | `deckwatch_active_sse_connections` | gauge | (none) | Currently open log-stream SSE connections |
