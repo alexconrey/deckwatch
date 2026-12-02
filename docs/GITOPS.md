@@ -57,6 +57,31 @@ Each build attempt is recorded in the `builds` table with FK to
 `created_at`. This provides a persistent audit trail of all builds, unlike
 the old model where only the most recent build status was tracked.
 
+A row's `status` is `building`, `success`, `failed` or `superseded`. When a
+new build starts for an application while an earlier one is still
+`building`, the earlier row becomes `superseded` (with `completed_at` set and
+`error_message` naming the new job): only the newest build is followed to
+completion. Building the same commit again reuses its job name, so it resets
+that commit's row (status `building`, new `started_at`, completion time,
+error and log cleared) rather than adding a second one.
+
+### Watcher time limits and liveness
+
+The watcher runs every stage (polling, build monitoring, plugin and
+OpenTelemetry reconciliation, resource gauges) in one background task, so
+each stage has a time limit: a stage that hits it is logged as
+`watcher phase timed out; skipping it this cycle`, with the stage's name in
+`phase`, and the next stage and cycle run as usual. Each repository's check
+inside a poll has its own limit (2 minutes), so one unresponsive repository
+doesn't hold up the others.
+
+The watcher records a heartbeat after every stage and every repository it
+checks, exported as `deckwatch_watcher_last_tick_timestamp_seconds`. If it
+goes `DECKWATCH_WATCHER_STALE_AFTER` seconds (600 by default; 0 turns the
+check off) without one, `/api/healthz`, the chart's liveness probe, fails and
+Kubernetes restarts the container. The check starts once the watcher does, so
+it can't fail a pod that is still starting.
+
 ### Legacy annotation migration
 
 Deployments that still carry the old `deckwatch.io/` annotation-based config

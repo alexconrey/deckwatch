@@ -131,3 +131,12 @@ fn frontend_dir_override() {
         Config::try_parse_from(["deckwatch", "--frontend-dir", "/opt/deckwatch/dist"]).unwrap();
     assert_eq!(cfg.frontend_dir, "/opt/deckwatch/dist");
 }
+
+#[test]
+fn the_watcher_goes_stale_after_10_minutes_by_default() {
+    let cfg = Config::try_parse_from(["deckwatch"]).unwrap();
+    assert_eq!(cfg.watcher_stale_after, 600);
+    let cfg = Config::try_parse_from(["deckwatch", "--watcher-stale-after", "0"]).unwrap();
+    assert_eq!(cfg.watcher_stale_after, 0);
+    assert!(Config::try_parse_from(["deckwatch", "--watcher-stale-after", "-1"]).is_err());
+}

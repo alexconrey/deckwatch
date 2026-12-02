@@ -2200,7 +2200,10 @@ async fn tool_watch_build(state: &AppState, args: &serde_json::Value) -> Result<
             .map_err(|e| format!("db error: {e}"))?;
 
         if let Some(row) = build_row {
-            if row.status == "success" || row.status == "failed" {
+            if row.status == "success"
+                || row.status == "failed"
+                || row.status == crate::watcher::BUILD_STATUS_SUPERSEDED
+            {
                 let result = serde_json::json!({
                     "job_name": row.job_name,
                     "commit_sha": row.commit_sha,
