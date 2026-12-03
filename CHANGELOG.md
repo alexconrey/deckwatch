@@ -17,6 +17,8 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
 ### Upgrade notes
 
 - **Back up the database before upgrading.** This release migrates it on
@@ -1496,5 +1498,6 @@ Releases up to 0.6.7 have no changelog. See their
 [tags](https://github.com/alexconrey/deckwatch/tags) and, for some of them,
 [GitHub Releases](https://github.com/alexconrey/deckwatch/releases).
 
-[Unreleased]: https://github.com/alexconrey/deckwatch/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/alexconrey/deckwatch/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/alexconrey/deckwatch/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/alexconrey/deckwatch/compare/v0.6.7...v0.7.0
