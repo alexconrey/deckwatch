@@ -298,7 +298,7 @@ audit-logged as `mcp_tuning.guardrails.<field>`.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `workload_policy` | `restrictive` | `restrictive`: the typed create and update tools (`create_pod`, `create_deployment`, `update_deployment`, `create_service`, the RBAC tools, ...) and the custom resource tools refuse privileged containers, privilege escalation, host namespaces, `hostPath` volumes, host ports, capabilities beyond the container runtime's defaults, risky volume types (nfs, inline csi, gitRepo, ...), Unconfined seccomp or AppArmor profiles, NodePort, LoadBalancer and ExternalName Services and `externalIPs`, ingress snippet annotations, RBAC escalation and pod-security namespace labels set to `privileged`. An update is checked with a server-side dry run, so updating a workload that already breaks a rule is refused too. `permissive`: every workload guardrail off, as with mcp-k8s 0.5. |
+| `workload_policy` | `restrictive` | `restrictive`: the typed create and update tools (`create_pod`, `create_deployment`, `update_deployment`, `create_service`, the RBAC tools, ...) and the custom resource tools refuse privileged containers, privilege escalation, host namespaces, `hostPath` volumes, host ports, capabilities beyond the container runtime's defaults, risky volume types (nfs, inline csi, gitRepo, ...), Unconfined seccomp or AppArmor profiles, NodePort, LoadBalancer and ExternalName Services and `externalIPs`, ingress snippet annotations, RBAC escalation and pod-security namespace labels set to `privileged`. An update is checked with a server-side dry run, so updating a workload that already breaks a rule is refused too. Deckwatch's own ingress tools apply the ingress rules too (see below). `permissive`: every workload guardrail off, as with mcp-k8s 0.5. |
 | `exceptions` | none | Rules `restrictive` lets through anyway (see below). Ignored in permissive mode. |
 | `allowed_custom_resource_groups` | none | API groups whose custom resources `create_custom_resource` and `update_custom_resource` may write, such as `cert-manager.io`, or `*` for any. With none, custom resource writes are refused: an operator can turn a custom resource into pods or RBAC objects. Built-in groups such as `apps` are refused here, since the typed tools write those kinds. Cluster-scoped custom resource kinds stay refused in restrictive mode. Ignored in permissive mode, which allows every group. Reads are never affected. |
 | `allow_privileged_csr` | `false` | Lets `approve_csr` approve CertificateSigningRequests for `system:masters`, any other `system:` user or group (nodes, control-plane components, service accounts, `system:anonymous`), and requests it can't parse. Such a certificate can act as cluster-admin or as a node. A node's request for its own serving certificate is approved either way. Applies in both modes. |
@@ -332,6 +332,28 @@ applying the object with `apply_manifest`. mcp-k8s's per-resource action
 switches (its read-only mode) aren't exposed either: every action is
 allowed.
 
+Deckwatch serves its own ingress tools, with its ingress templates. They
+check what they write with mcp-k8s's ingress rules, as mcp-k8s's own
+ingress tools do: no `*-snippet` annotations, no nginx configuration (`;`,
+braces, quotes, `_by_lua`, ...) in `nginx.ingress.kubernetes.io/*` values,
+plain http(s) URLs in the URL annotations (`auth-url`, ...), and no
+characters in a path that can inject proxy configuration. The
+`allow_ingress_snippets` exception, or the permissive policy, lets these
+through.
+
+- `create_ingress` checks the Ingress with the template's annotations
+  merged in, and `update_ingress` checks the whole Ingress as it will be
+  written. A refused Ingress leaves nothing behind: the backend Service is
+  created only after the check.
+- `create_application` with `ingress_host` checks its Ingress, with the
+  template's annotations, before it creates anything. If the Ingress then
+  fails, the call fails too, and says that the application was created.
+- `create_ingress_template` and `update_ingress_template` check the
+  template's annotations, as every Ingress created from it will carry them,
+  so a template can't hold what the policy refuses. A template that already
+  holds them (saved in the web UI, say) can't be changed over MCP until
+  they're gone, and every MCP call that uses it is refused.
+
 `create_deployment` and `update_deployment` also run deckwatch's
 [plugins](PLUGINS.md#which-writes-run-plugins), after these checks: a call
 they refuse runs no plugin, and what the plugins add to the Deployment is
@@ -361,12 +383,14 @@ applied.
 
 ### What the guardrails don't cover
 
-- **Deckwatch's own tools.** `create_ingress` and `update_ingress` (deckwatch's
-  versions, with ingress templates), `create_ingress_template`,
-  `create_application`, the plugin and GitOps tools create objects through
-  deckwatch's own code, which the workload policy doesn't check. In
-  particular, ingress annotations from agents or templates aren't checked for
-  snippets.
+- **Deckwatch's own tools, apart from the ingress tools.**
+  `create_application`'s starter Deployment and the plugin and GitOps tools
+  create objects through deckwatch's own code, which the workload policy
+  doesn't check. The ingress rules (see above) don't cover hosts, or other
+  controllers' annotations such as ALB IngressGroups.
+- **The web UI and the REST API.** The guardrails apply to MCP calls only.
+  Ingresses and ingress templates saved in the web UI or through the REST
+  API aren't checked, although an MCP call that uses such a template is.
 - **`exec_pod`.** Deckwatch serves its own non-interactive `exec_pod`, so
   mcp-k8s's exec limits (since 0.7: a 60 s timeout, a 1 MiB cap per output
   stream, and refusing pods with node-level access) don't apply to it yet.
