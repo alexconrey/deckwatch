@@ -19,6 +19,32 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **Back up the database before upgrading.** This release migrates it on
+  startup: `m20261125_000001_application_observability` adds the nullable
+  `applications.observability` column (#404). deckwatch 0.7.x then refuses
+  to start: sea-orm reports the migration as missing ("this migration has
+  been applied but its file is missing"), and the pod crash-loops. To roll
+  back without restoring the backup:
+  1. Turn OpenTelemetry injection off on every application that has it on
+     (the application's Observability tab), and wait until its workloads no
+     longer carry the `observability.deckwatch.io/otel-env` annotation (the
+     reconciler runs about every 10 seconds, and the pods restart once).
+     deckwatch has then removed the `OTEL_*` variables it set, which 0.7.x
+     doesn't know about and would leave in place.
+  2. Delete the migration's row:
+     `DELETE FROM seaql_migrations WHERE version = 'm20261125_000001_application_observability';`
+     The image has no shell, so with the chart's SQLite volume, scale
+     deckwatch to 0 and run it from a pod that mounts the `<release>-db` PVC
+     (the database is `/data/deckwatch.db`).
+  3. Deploy 0.7.x. A pod of this release that starts after step 2 records
+     the migration again.
+
+  The column can stay, since 0.7.x doesn't read it. Upgrading again later is
+  safe: the migration adds the column only if it's missing, then records
+  itself again. A settings save on 0.7.x drops the settings only this
+  release stores, the OTLP endpoints and Grafana settings under **Settings →
+  Observability** and the MCP guardrails, so check them after upgrading
+  again. (#324)
 - **Run one deckwatch replica; multi-replica isn't supported yet (#397).**
   Every replica runs the background work: GitOps polling and builds, plugin
   reconciliation and the plugin status worker. Two replicas can start the
