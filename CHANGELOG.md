@@ -254,7 +254,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `skill://<skill>/<path>` serve them, with `ttlMs: 60000` and `private`.
   Claude Code shows them as `<server>:<skill>`. 2025-11-25 clients don't see
   them and get the same rules in the server instructions. See
-  [docs/MCP.md](docs/MCP.md#skills). (#439, #430)
+  [docs/MCP.md](docs/MCP.md#skills). (#439, #430, #447)
 - **Plugins can ship skills.** A plugin's `metadata()` can return `skills`
   (deckwatch-plugin-sdk 0.10.2), and deckwatch serves them while the plugin
   is enabled and loaded, and drops them when it's disabled, removed or
@@ -394,7 +394,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   load the skills, `create_application`, `create_ingress`, `get_application`,
   `set_gitops`, `trigger_build` and `update_deployment` end with a one-line
   pointer to their skill; 2025-11-25 clients get these tool descriptions as
-  before. (#439)
+  before. (#439, #447)
 - **Failing to create a plugin's ServiceAccount is now reported**, as a
   `plugin.k8s_apply_failed` error event on the plugin's status (and in the
   provision or refresh response), instead of only a log line. On Deployment
@@ -627,7 +627,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   against every tool deckwatch lists (each tool a skill names exists), that
   every skill a built-in skill points at is served, and that the SDK's
   pinned `metadata_with_skills_json` reads and serves as the SDK writes it.
-  (#439)
+  (#439, #447)
 - `tests/deprecated_mcp_metrics.rs` fails if mcp-k8s's deprecated metric names
   appear in `src/`, `frontend/src/` or `dashboards/`. The dashboard tests
   check that the MCP queries filter on the job variable and never mix in
