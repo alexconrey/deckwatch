@@ -35,6 +35,18 @@ pub async fn connect(database_url: &str) -> Result<DatabaseConnection, DbErr> {
     Ok(db)
 }
 
+/// [`connect`] with a single connection, for tests: queries then run one at
+/// a time, in the order they asked for the connection (the pool hands it
+/// out first come, first served).
+#[cfg(test)]
+pub(crate) async fn connect_single(database_url: &str) -> Result<DatabaseConnection, DbErr> {
+    let mut opts = ConnectOptions::new(database_url);
+    opts.max_connections(1).sqlx_logging(false);
+    let db = Database::connect(opts).await?;
+    Migrator::up(&db, None).await?;
+    Ok(db)
+}
+
 /// Ensure an `applications` row exists for the given namespace/name pair.
 /// Uses `{ns}/{name}` as the primary key. Inserts a minimal row if missing,
 /// no-ops if it already exists. Call this before inserting into any table

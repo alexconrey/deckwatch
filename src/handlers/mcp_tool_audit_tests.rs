@@ -5,6 +5,7 @@
 //! the allowlist is ever stored.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::HeaderMap;
@@ -25,10 +26,14 @@ use crate::test_tracing::capture;
 
 /// A state whose Kubernetes API is `kube_client`, with a migrated SQLite
 /// database in a temp dir and `allowed` as the namespace allowlist.
+///
+/// The database has a single connection. Audit rows are written in the
+/// background, a task per call, and with one connection those writes run
+/// one at a time in the order of the calls (see [`rows_through_sentinel`]).
 async fn state_with(kube_client: kube::Client, allowed: &[&str]) -> (AppState, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut state = build_test_state().await;
-    state.db = crate::db::connect(&format!(
+    state.db = crate::db::connect_single(&format!(
         "sqlite://{}/audit.db?mode=rwc",
         dir.path().display()
     ))
@@ -49,25 +54,36 @@ async fn mcp_rows(state: &AppState) -> Vec<audit_log::Model> {
     rows
 }
 
-/// The MCP rows once there are `n` (audit writes run in the background).
-async fn wait_for_rows(state: &AppState, n: usize) -> Vec<audit_log::Model> {
+/// The MCP rows once `ready` holds for them: audit writes run in the
+/// background.
+async fn wait_for(
+    state: &AppState,
+    what: &str,
+    ready: impl Fn(&[audit_log::Model]) -> bool,
+) -> Vec<audit_log::Model> {
     for _ in 0..500 {
         let rows = mcp_rows(state).await;
-        if rows.len() >= n {
+        if ready(&rows) {
             return rows;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("expected {n} audit rows, got {:?}", mcp_rows(state).await);
+    panic!("no {what} after 5 s: {:?}", mcp_rows(state).await);
 }
 
-/// Make `calls`, then a write as a sentinel, and return the rows the calls
-/// wrote (writes land in order, so the sentinel's row comes after theirs).
-async fn rows_of(state: &AppState, calls: Vec<Value>) -> Vec<audit_log::Model> {
-    let before = mcp_rows(state).await.len();
-    for c in calls {
-        post(state, HeaderMap::new(), c).await;
-    }
+/// The MCP rows once there are `n`.
+async fn wait_for_rows(state: &AppState, n: usize) -> Vec<audit_log::Model> {
+    wait_for(state, &format!("{n} audit rows"), |rows| rows.len() >= n).await
+}
+
+fn is_sentinel(row: &audit_log::Model) -> bool {
+    row.namespace == "sentinel"
+}
+
+/// Make a write as a sentinel, and return the MCP rows once its row is in.
+/// The audit writes land in the order of their calls (see [`state_with`]),
+/// so the rows of every call made before the sentinel are in too.
+async fn rows_through_sentinel(state: &AppState) -> Vec<audit_log::Model> {
     post(
         state,
         HeaderMap::new(),
@@ -77,14 +93,17 @@ async fn rows_of(state: &AppState, calls: Vec<Value>) -> Vec<audit_log::Model> {
         ),
     )
     .await;
-    wait_for_rows(state, before + 1).await;
-    // Let any straggler land before counting.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut rows = mcp_rows(state).await;
-    let sentinel = rows
-        .iter()
-        .position(|r| r.namespace == "sentinel")
-        .expect("sentinel row");
+    wait_for(state, "sentinel row", |rows| rows.iter().any(is_sentinel)).await
+}
+
+/// Make `calls` and return the rows they wrote.
+async fn rows_of(state: &AppState, calls: Vec<Value>) -> Vec<audit_log::Model> {
+    let before = mcp_rows(state).await.len();
+    for c in calls {
+        post(state, HeaderMap::new(), c).await;
+    }
+    let mut rows = rows_through_sentinel(state).await;
+    let sentinel = rows.iter().position(is_sentinel).unwrap();
     rows.remove(sentinel);
     rows.split_off(before)
 }
@@ -236,7 +255,7 @@ async fn guardrail_denials_are_audited_reads_too() {
     let rows: Vec<audit_log::Model> = mcp_rows(&state)
         .await
         .into_iter()
-        .filter(|r| r.namespace != "sentinel")
+        .filter(|r| !is_sentinel(r))
         .collect();
     let summary: Vec<(&str, &str, &str, &str)> = rows
         .iter()
@@ -405,9 +424,14 @@ async fn a_tool_reusing_an_audited_handler_is_still_one_row() {
         body["result"].is_object(),
         "the tool should succeed: {body}"
     );
-    let _ = wait_for_rows(&state, 1).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let all = audit_log::Entity::find().all(&state.db).await.unwrap();
+    rows_through_sentinel(&state).await;
+    let all: Vec<audit_log::Model> = audit_log::Entity::find()
+        .all(&state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| !is_sentinel(r))
+        .collect();
     assert_eq!(all.len(), 1, "{all:?}");
     assert_eq!(
         (
@@ -419,29 +443,33 @@ async fn a_tool_reusing_an_audited_handler_is_still_one_row() {
     );
 }
 
-/// A Kubernetes API that never answers.
-fn hanging_client() -> kube::Client {
-    let service = tower::service_fn(|_req: axum::http::Request<kube::client::Body>| {
+/// A Kubernetes API that never answers, and the signal it gives when a
+/// request reaches it.
+fn hanging_client() -> (kube::Client, Arc<tokio::sync::Notify>) {
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let signal = reached.clone();
+    let service = tower::service_fn(move |_req: axum::http::Request<kube::client::Body>| {
+        signal.notify_one();
         futures::future::pending::<
             Result<axum::http::Response<kube::client::Body>, std::convert::Infallible>,
         >()
     });
-    kube::Client::new(service, "default")
+    (kube::Client::new(service, "default"), reached)
 }
 
 #[tokio::test]
 async fn a_call_dropped_midway_is_audited_as_cancelled() {
-    let (state, _dir) = state_with(hanging_client(), &[]).await;
-    let timed_out = tokio::time::timeout(
-        Duration::from_millis(200),
-        post(
+    let (client, reached) = hanging_client();
+    let (state, _dir) = state_with(client, &[]).await;
+    // Drop the call once the tool is waiting on the API, so it is midway.
+    tokio::select! {
+        _ = post(
             &state,
             HeaderMap::new(),
             call("delete_namespace", json!({"name": "staging"})),
-        ),
-    )
-    .await;
-    assert!(timed_out.is_err(), "the call should hang");
+        ) => panic!("the call should hang"),
+        () = reached.notified() => {}
+    }
     let rows = wait_for_rows(&state, 1).await;
     assert_eq!(
         (rows[0].tool.as_str(), rows[0].outcome.as_str()),

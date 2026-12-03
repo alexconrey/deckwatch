@@ -275,6 +275,11 @@ jobs:
       - name: helm lint
         run: helm lint helm/deckwatch --set image.repository=test --set image.tag=test
 
+      # Renders the chart with helm template and checks the Deployment's
+      # replicas and update strategy, and the PVCs created, for each case.
+      - name: Chart rendering tests
+        run: bash .github/scripts/chart-test.sh
+
   # publish.yml runs .github/scripts/release-notes.sh and release-on-main.sh
   # on every v* tag and publishes nothing unless both pass. Test each of their
   # refusals here, and check that main could be tagged as it is: the version in Cargo.toml,

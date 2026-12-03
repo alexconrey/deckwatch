@@ -27,6 +27,11 @@ Changes merged since the last release are listed under `[Unreleased]`.
   before this release usually still have the `http://` one, and on a
   deckwatch served over HTTPS the browser blocks it: the Marketplace shows a
   fetch error instead of the catalog. (#443)
+- **`/api/healthz`, the chart's liveness probe, now fails when the GitOps
+  watcher stops making progress, so Kubernetes restarts the container.** The
+  limit is `DECKWATCH_WATCHER_STALE_AFTER` seconds, 600 by default; set it
+  with the chart's `extraEnv`, or to `0` to keep the old behaviour. The check
+  starts once the watcher does, so it doesn't affect startup. (#446)
 - **A REST deployment update keeps the container's resources unless it sets
   them.** `PUT /api/namespaces/{ns}/deployments/{name}` used to remove the
   first container's CPU and memory requests and limits whenever the request
@@ -453,6 +458,37 @@ Changes merged since the last release are listed under `[Unreleased]`.
   that request as mixed content. The default, and the Settings page's
   placeholder for the field, are now `https://market.deckwatch.io/catalog.json`.
   A URL already stored in the settings is kept; see Upgrade notes. (#443)
+- **The chart's rollouts no longer hang on the filesystem registry's
+  ReadWriteOnce PVC.** The chart ran one replica with the Recreate strategy
+  only while it mounted the SQLite data volume. With the registry on
+  filesystem storage and no data volume (a Postgres or MySQL `database.url`,
+  or `database.persistence.enabled: false`), it used `replicaCount` and a
+  rolling update, so a new pod scheduled on another node waited for the
+  volume the old pod still held (Multi-Attach) and the rollout never
+  finished. Now the chart runs one replica with Recreate whenever it mounts
+  the data volume or a registry PVC that isn't ReadWriteMany, and
+  `replicaCount` is ignored then; for more replicas, set
+  `registry.accessMode: ReadWriteMany` or use S3 storage. The chart creates
+  the same PVCs as before, and the default install renders as before. The
+  `values.yaml` comments for `database.persistence` now say that the volume
+  at `/data` also holds uploaded plugins, which are lost on restart without
+  it, and that with `database.urlFromSecret` the chart keeps the volume
+  unless `persistence.enabled` is `false`. (#442)
+- **The GitOps watcher can no longer hang for good.** Every stage of its
+  cycle (polling, build monitoring, plugin and OpenTelemetry reconciliation,
+  pending resources, resource gauges) now has a time limit, and so does each
+  repository's check inside a poll. A stage that runs out of time is logged
+  (`watcher phase timed out; skipping it this cycle`, naming the stage) and
+  the rest carry on. Before, one stuck call stopped all polling and build
+  finalization, with nothing logged, until the pod restarted. The new
+  `deckwatch_watcher_last_tick_timestamp_seconds` gauge shows when the
+  watcher last made progress. (#445, #446)
+- **Building the same commit again no longer fails to record the build.**
+  The second build's history row hit `idx_builds_job_name`; now the
+  commit's row is reset to `building`. (#445, #446)
+- **A build replaced by a newer one for the same application is marked
+  `superseded`** instead of staying `building` forever in the build
+  history. (#445, #446)
 - **Saving a Deployment's pod labels and annotations, or its node affinity,
   no longer removes its container's CPU and memory requests and limits.** The
   REST update replaced the first container's resources on every call, so a
