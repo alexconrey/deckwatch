@@ -425,7 +425,11 @@ The mcp-k8s permissions (workload policy, `apply_manifest`, Secret values,
 privileged CSRs, secure defaults) come from the `mcp_tuning.guardrails`
 settings (`src/handlers/mcp_guardrails.rs`), read on every `tools/list` and
 `tools/call`; `tools/list` is built from them (`listed_tools()`), so it never
-lists a tool deckwatch doesn't serve. See "Guardrails" in `docs/MCP.md`.
+lists a tool deckwatch doesn't serve. Deckwatch's own ingress tools (and
+`create_application`'s Ingress) build their Ingresses and templates
+themselves, so they check them with the same workload policy
+(`mcp_guardrails::check_ingress`) before anything is written; the REST
+ingress handlers don't. See "Guardrails" in `docs/MCP.md`.
 
 ## Plugins
 

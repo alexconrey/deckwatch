@@ -19,6 +19,19 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **MCP calls that write an Ingress or an ingress template are now checked
+  against the guardrails** (see Security). With the default restrictive
+  policy, `create_ingress`, `update_ingress`, `create_application` with
+  `ingress_host`, `create_ingress_template` and `update_ingress_template`
+  refuse ingress-nginx `*-snippet` annotations, nginx configuration in
+  `nginx.ingress.kubernetes.io/*` values and injection characters in paths,
+  including annotations that come from an ingress template. If one of your
+  ingress templates holds such annotations, MCP calls that use it (or use
+  it as the default) are refused until you remove them or add the
+  `allow_ingress_snippets` exception (**Settings → MCP Tuning → Kubernetes
+  tool guardrails**). `create_application` now fails when its Ingress can't
+  be created, and says that the application was; it used to report success.
+  The web UI and the REST API are unchanged. (#420, #457)
 - **If your settings still say `http://market.deckwatch.io/catalog.json`,
   change it to `https://market.deckwatch.io/catalog.json`** (**Settings →
   Advanced → Marketplace URL**). The default is now the `https://` URL (see
@@ -131,9 +144,10 @@ Changes merged since the last release are listed under `[Unreleased]`.
     is now `mcp-k8s`.
 
   Tool errors are still JSON-RPC errors, as before. The guardrails cover the
-  mcp-k8s tools; deckwatch's own tools (`create_ingress`, `update_ingress`,
-  ingress templates, `create_application`, plugins) and its `exec_pod` aren't
-  checked against them yet. See [docs/MCP.md](docs/MCP.md#guardrails). (#403)
+  mcp-k8s tools and deckwatch's ingress tools (see Security); deckwatch's
+  other tools (`create_application`'s starter Deployment, plugins, GitOps)
+  and its `exec_pod` aren't checked against them yet. See
+  [docs/MCP.md](docs/MCP.md#guardrails). (#403, #457)
 - **The bundled Grafana dashboards need deckwatch's OTLP metrics export.**
   The MCP dashboard and the overview's AI / MCP row now read
   `mcp_server_operation_duration_seconds`, the histogram deckwatch exports
@@ -184,6 +198,22 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Security
 
+- **MCP: deckwatch's own ingress tools skipped the workload guardrails,
+  including the ingress snippet check.** `create_ingress`, `update_ingress`,
+  `create_ingress_template`, `update_ingress_template` and
+  `create_application` with `ingress_host` build Ingresses in deckwatch's
+  own code, which mcp-k8s's workload policy never saw. So with the default
+  restrictive policy an agent could still write ingress-nginx `*-snippet`
+  annotations and nginx configuration in annotation values (the
+  IngressNightmare class), directly or through an ingress template, the
+  default one included. These tools now check the Ingress, or the
+  template's annotations, with mcp-k8s's `check_ingress` under the same
+  guardrail settings as every other MCP tool, before anything is written,
+  and a refusal names the setting that would allow it
+  (`allow_ingress_snippets`). `create_application` also no longer discards
+  its Ingress's result, so a refused or failed Ingress no longer reports
+  success. See Upgrade notes and
+  [docs/MCP.md](docs/MCP.md#guardrails). (#420, #457)
 - **Plugins can't put an IAM role on a namespace's `default` ServiceAccount.**
   Every pod that doesn't name a ServiceAccount runs as `default`, and
   deckwatch would set a plugin's IRSA role on it when the plugin asked for a
