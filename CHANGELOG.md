@@ -31,7 +31,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `existingSecret` to that Secret's name. Installs managed with
   `helm install` and `helm upgrade` need no change. Values stored under a key
   that an earlier upgrade replaced can't be recovered; enter them again.
-  (#322)
+  (#322, #455)
 - **If your settings still say `http://market.deckwatch.io/catalog.json`,
   change it to `https://market.deckwatch.io/catalog.json`** (**Settings →
   Advanced → Marketplace URL**). The default is now the `https://` URL (see
@@ -475,7 +475,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   With `value` or `existingSecret` set, the chart renders exactly as before.
   The `encryptionKey` comments in `values.yaml` no longer say `value` is
   required for Argo CD; they recommend `existingSecret`, which keeps the key
-  out of your values. See Upgrade notes. (#322)
+  out of your values. See Upgrade notes. (#322, #455)
 - **Plugins get their `secret` config fields decrypted.** The plugin
   settings form stores them encrypted, and deckwatch passed them to the
   plugin as stored, so with an encryption key set (as the Helm chart always
@@ -484,7 +484,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   through MCP `update_plugin_config`, is passed as it is. A value that looks
   encrypted but doesn't decrypt is passed as stored, and deckwatch logs a
   warning naming the plugin and field; enter the value again. See
-  [docs/PLUGINS.md](docs/PLUGINS.md#config-field-types). (#251)
+  [docs/PLUGINS.md](docs/PLUGINS.md#config-field-types). (#251, #455)
 - **The plugin Marketplace loads when deckwatch is served over HTTPS.** The
   default `marketplace_url` was `http://market.deckwatch.io/catalog.json`.
   The browser fetches the catalog itself, so on an HTTPS page it blocked
