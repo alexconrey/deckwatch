@@ -52,7 +52,7 @@ async fn tools(state: &AppState) -> Vec<Value> {
         method: "tools/list".to_string(),
         params: json!({}),
     };
-    let resp = handle_tools_list(state, &req).await;
+    let resp = handle_tools_list(state, &req, mcp_skills::Skills::NotServed).await;
     resp.result.unwrap()["tools"].as_array().unwrap().clone()
 }
 

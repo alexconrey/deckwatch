@@ -394,6 +394,50 @@ pub fn is_unserved(tool: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Ingresses deckwatch writes itself
+// ---------------------------------------------------------------------------
+
+/// Check an Ingress one of deckwatch's own MCP tools is about to write
+/// (`create_ingress`, `update_ingress`, `create_application`'s), with the
+/// rules mcp-k8s's own ingress tools apply (`mcp_k8s::policy::check_ingress`):
+/// no snippet annotations, no nginx configuration in
+/// `nginx.ingress.kubernetes.io/*` values, plain URLs in the URL annotations,
+/// no injection characters in paths. The error is mcp-k8s's rejection, which
+/// names the rule; `with_setting_hint` adds the deckwatch setting. The
+/// rejection is recorded on the tool call's span, as mcp-k8s records its own.
+pub fn check_ingress(
+    policy: &WorkloadPolicy,
+    ingress: &k8s_openapi::api::networking::v1::Ingress,
+) -> Result<(), String> {
+    let object = serde_json::to_value(ingress).map_err(|e| e.to_string())?;
+    let mut violations = Vec::new();
+    mcp_k8s::policy::check_ingress(policy, &object, &mut violations);
+    mcp_k8s::policy::into_result(violations).map_err(|e| e.to_string())
+}
+
+/// Check an ingress template's annotations as [`check_ingress`] would on an
+/// Ingress created from it, which carries them: a template can't hold what
+/// the policy refuses.
+pub fn check_ingress_template(
+    policy: &WorkloadPolicy,
+    annotations: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let ingress = k8s_openapi::api::networking::v1::Ingress {
+        metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+            annotations: Some(annotations.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    check_ingress(policy, &ingress).map_err(|e| {
+        format!(
+            "Every Ingress created from this template would carry its annotations, so the \
+             template wasn't saved. {e}"
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Refusal messages
 // ---------------------------------------------------------------------------
 
