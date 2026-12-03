@@ -17,6 +17,8 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
 ### Upgrade notes
 
 - **Back up the database before upgrading.** This release migrates it on
@@ -770,6 +772,13 @@ Changes merged since the last release are listed under `[Unreleased]`.
   exposes; mcp-k8s 0.8 removes them. Dashboards should move to the
   OpenTelemetry metric `mcp.server.operation.duration`, as the bundled ones
   have (see Changed). (#403, #427)
+- deckwatch-plugin-sdk v0.10.1 → v0.10.2, for `wants_service_accounts` from
+  `provision()` and plugin skills (see Added). The SDK is a new dependency in
+  this release (see Internal and CI). (#431, #439)
+- Patch updates: clap 4.6.9 → 4.6.10 and jiff 1.0.2 → 1.0.3 (#417);
+  chart.js 4.6.1 → 4.6.2 (#405); vite 8.3.8 → 8.4.0, vitest and
+  `@vitest/coverage-v8` 5.1.1 → 5.1.2, and `@types/node` 26.6.6 → 26.6.11
+  (#407).
 
 ### Internal and CI
 
@@ -793,14 +802,23 @@ Changes merged since the last release are listed under `[Unreleased]`.
   plugins (`PluginContext`, `PluginResult`, `PluginMetadata`, the provision
   and deprovision requests and results, events, sidecars), instead of its own
   copies, which had drifted from the SDK's in both directions. The SDK is a
-  new dependency, pinned to v0.10.1 by git tag (its only dependencies are
-  serde and serde_json). The wire format doesn't change:
+  new dependency, pinned by git tag (v0.10.1 here, v0.10.2 since #431; see
+  Dependencies), and its only dependencies are serde and serde_json. The wire
+  format doesn't change:
   `src/plugins_contract_tests.rs` checks that plugin output deckwatch accepted
   still parses to the same values, output it refused is refused with the same
   message, and what deckwatch sends plugins, stores and serves is byte for
   byte the same. Only a few `plugin.output_invalid` messages read
   differently: they name the SDK's `EnvVarSource`, `SecretKeyRef` and
   `ConfigMapKeyRef`, without deckwatch's `Spec` suffix. (#434, #288)
+- A Playwright `e2e` CI job runs visual-regression screenshots of the UI,
+  compared against committed baselines, and functional tests that drive the
+  UI and assert the API requests it makes, against a production build with a
+  fully mocked API. (#351)
+- Two MCP test flakes are fixed in the tests, without retries, sleeps or
+  looser assertions: the request span the telemetry tests sometimes didn't
+  find ("one MCP server span"), and a missing audit row in the tool audit
+  tests. (#444)
 
 ## [0.7.0] - 2026-11-25
 
@@ -1480,5 +1498,6 @@ Releases up to 0.6.7 have no changelog. See their
 [tags](https://github.com/alexconrey/deckwatch/tags) and, for some of them,
 [GitHub Releases](https://github.com/alexconrey/deckwatch/releases).
 
-[Unreleased]: https://github.com/alexconrey/deckwatch/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/alexconrey/deckwatch/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/alexconrey/deckwatch/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/alexconrey/deckwatch/compare/v0.6.7...v0.7.0
