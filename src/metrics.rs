@@ -227,6 +227,13 @@ pub fn record_gitops_poll_duration(duration_s: f64) {
     histogram!("deckwatch_gitops_poll_duration_seconds").record(duration_s);
 }
 
+/// Set the gauge holding the Unix time (seconds) the GitOps watcher last
+/// made progress. `time() - deckwatch_watcher_last_tick_timestamp_seconds`
+/// is how long it has been stuck. Call from the watcher's heartbeat.
+pub fn set_watcher_last_tick(unix_secs: f64) {
+    gauge!("deckwatch_watcher_last_tick_timestamp_seconds").set(unix_secs);
+}
+
 /// Increment/decrement the active SSE connection gauge. Pair `sse_opened`
 /// with `sse_closed` — one on stream start, one on stream end (including
 /// error paths).

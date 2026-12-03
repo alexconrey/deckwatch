@@ -950,14 +950,17 @@ fn shas_are_abbreviated_by_characters() {
 #[tokio::test]
 async fn a_panicking_watcher_phase_is_logged_and_the_next_one_runs() {
     let (outputs, captured) = crate::test_tracing::capture(async {
-        let first = guarded("test_phase", async {
+        let first = guarded("test_phase", std::time::Duration::from_secs(60), async {
             let text = "\u{e9}t\u{e9}";
             // A byte-offset slice inside a multi-byte character.
             let cut = &text[..1];
             cut.len()
         })
         .await;
-        let second = guarded("test_phase", async { 42 }).await;
+        let second = guarded("test_phase", std::time::Duration::from_secs(60), async {
+            42
+        })
+        .await;
         (first, second)
     })
     .await;
@@ -2618,4 +2621,176 @@ async fn live_cluster_release_removes_only_plugin_owned_fields() {
 
     let _ = deps.delete("shop-web", &DeleteParams::default()).await;
     let _ = cjs.delete("shop-nightly", &DeleteParams::default()).await;
+}
+
+#[tokio::test]
+async fn a_watcher_phase_that_runs_out_of_time_is_logged_and_the_next_one_runs() {
+    let (outputs, captured) = crate::test_tracing::capture(async {
+        let first = guarded(
+            "stuck_phase",
+            std::time::Duration::from_millis(20),
+            std::future::pending::<()>(),
+        )
+        .await;
+        let second = guarded("test_phase", std::time::Duration::from_secs(60), async {
+            7
+        })
+        .await;
+        (first, second)
+    })
+    .await;
+    assert_eq!(outputs, (None, Some(7)));
+
+    let events = captured.events_on("deckwatch::watcher");
+    let event = events
+        .iter()
+        .find(|e| e.message == "watcher phase timed out; skipping it this cycle")
+        .expect("the time-out is logged");
+    assert_eq!(event.fields["phase"], "stuck_phase");
+}
+
+#[test]
+fn plugin_stages_get_room_for_the_plugin_call_time_limit() {
+    use std::time::Duration;
+    assert_eq!(
+        stage_limits::plugin_stage(None),
+        stage_limits::PLUGIN_STAGE_MIN
+    );
+    assert_eq!(
+        stage_limits::plugin_stage(Some(Duration::from_secs(60))),
+        stage_limits::PLUGIN_STAGE_MIN
+    );
+    assert_eq!(
+        stage_limits::plugin_stage(Some(Duration::from_secs(600))),
+        Duration::from_secs(3000)
+    );
+    // The default heartbeat limit covers the longest stage at the default
+    // plugin call time limit, so it isn't raised out of the box.
+    let longest = stage_limits::longest_between_beats(Some(Duration::from_secs(60)));
+    assert!(
+        longest + Duration::from_secs(60) <= Duration::from_secs(DEFAULT_WATCHER_STALE_AFTER_SECS)
+    );
+}
+
+async fn builds_test_db() -> sea_orm::DatabaseConnection {
+    let db = crate::db::connect("sqlite::memory:")
+        .await
+        .expect("in-memory sqlite");
+    for app in ["app-a", "app-b"] {
+        crate::db::ensure_application(&db, "ns", app).await.unwrap();
+    }
+    db
+}
+
+async fn build_row(db: &sea_orm::DatabaseConnection, job_name: &str) -> builds::Model {
+    builds::Entity::find()
+        .filter(builds::Column::JobName.eq(job_name))
+        .one(db)
+        .await
+        .unwrap()
+        .expect("build row")
+}
+
+#[tokio::test]
+async fn rebuilding_a_commit_resets_its_build_row_instead_of_failing() {
+    let db = builds_test_db().await;
+    let t0 = DateTimeUtc::from_timestamp(1_000_000, 0).unwrap();
+    let t1 = DateTimeUtc::from_timestamp(1_000_600, 0).unwrap();
+    let job = "app-a-build-abc1234";
+
+    record_build_started(&db, "ns/app-a", job, "abc1234ff", "abc1234", t0)
+        .await
+        .unwrap();
+    let first = build_row(&db, job).await;
+    update_build_status(&db, job, "failed", Some("boom"), Some("log".into())).await;
+    assert_eq!(build_row(&db, job).await.status, "failed");
+
+    // The same commit again: same job name.
+    record_build_started(&db, "ns/app-a", job, "abc1234ff", "abc1234", t1)
+        .await
+        .expect("re-triggering a commit must not hit idx_builds_job_name");
+
+    let rows = builds::Entity::find().all(&db).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.id, first.id);
+    assert_eq!(row.created_at, first.created_at);
+    assert_eq!(row.status, "building");
+    assert_eq!(row.started_at, Some(t1));
+    assert_eq!(row.completed_at, None);
+    assert_eq!(row.error_message, None);
+    assert_eq!(row.build_log, None);
+}
+
+#[tokio::test]
+async fn a_new_build_supersedes_the_applications_unfinished_one() {
+    let db = builds_test_db().await;
+    let t0 = DateTimeUtc::from_timestamp(1_000_000, 0).unwrap();
+    let t1 = DateTimeUtc::from_timestamp(1_000_006, 0).unwrap();
+
+    record_build_started(
+        &db,
+        "ns/app-a",
+        "app-a-build-0000001",
+        "0000001",
+        "0000001",
+        t0,
+    )
+    .await
+    .unwrap();
+    update_build_status(&db, "app-a-build-0000001", "success", None, None).await;
+    record_build_started(
+        &db,
+        "ns/app-a",
+        "app-a-build-23fecf5",
+        "23fecf5",
+        "23fecf5",
+        t0,
+    )
+    .await
+    .unwrap();
+    // Another application's build in flight.
+    record_build_started(
+        &db,
+        "ns/app-b",
+        "app-b-build-1111111",
+        "1111111",
+        "1111111",
+        t0,
+    )
+    .await
+    .unwrap();
+
+    let superseded = record_build_started(
+        &db,
+        "ns/app-a",
+        "app-a-build-e834b04",
+        "e834b04",
+        "e834b04",
+        t1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(superseded, 1);
+
+    let old = build_row(&db, "app-a-build-23fecf5").await;
+    assert_eq!(old.status, BUILD_STATUS_SUPERSEDED);
+    assert_eq!(old.completed_at, Some(t1));
+    assert_eq!(
+        old.error_message.as_deref(),
+        Some("superseded by app-a-build-e834b04")
+    );
+    assert_eq!(
+        build_row(&db, "app-a-build-e834b04").await.status,
+        "building"
+    );
+    // Finished builds and other applications' builds are left alone.
+    assert_eq!(
+        build_row(&db, "app-a-build-0000001").await.status,
+        "success"
+    );
+    assert_eq!(
+        build_row(&db, "app-b-build-1111111").await.status,
+        "building"
+    );
 }
