@@ -136,11 +136,15 @@ pub struct Config {
     )]
     pub database_url: String,
 
-    /// Encryption key for API keys stored in the database. When set, the
-    /// settings credentials endpoint encrypts values with AES-256-GCM before
-    /// persisting them. The key is derived via SHA-256, so any non-empty
-    /// string works. In production, Helm generates a random Secret on first
-    /// install (`secret-encryption-key.yaml`).
+    /// Encryption key for credentials stored in the database: AI provider
+    /// keys, git tokens and plugin `secret` fields are encrypted with
+    /// AES-256-GCM before they're persisted. The key is derived via SHA-256,
+    /// so any non-empty string works. If it changes, none of the stored
+    /// values can be decrypted. The Helm chart reads it from
+    /// `encryptionKey.existingSecret`, or from a Secret it creates with a
+    /// random key and keeps across `helm upgrade`; `helm template` and Argo
+    /// CD can't keep that key, so they need `existingSecret` (or
+    /// `encryptionKey.value`).
     #[arg(long, env = "DECKWATCH_ENCRYPTION_KEY", default_value = "")]
     pub encryption_key: String,
 

@@ -81,6 +81,21 @@ pub async fn create(
     Path(ns): Path<String>,
     Json(req): Json<CreateIngressRequest>,
 ) -> Result<(StatusCode, Json<IngressDetail>), AppError> {
+    let ingress = new_ingress(&state, &ns, &req).await?;
+    let created = create_ingress(&state, &ns, &req, &ingress).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// The Ingress [`create`] writes for `req` in `ns`: its rules over the named
+/// ingress template, or the default one. Nothing is written.
+///
+/// The MCP tools check it against the workload policy before
+/// [`create_ingress`] writes it; the REST API doesn't.
+pub(crate) async fn new_ingress(
+    state: &AppState,
+    ns: &str,
+    req: &CreateIngressRequest,
+) -> Result<Ingress, AppError> {
     if req.name.is_empty() {
         return Err(AppError::BadRequest("name is required".to_string()));
     }
@@ -90,7 +105,7 @@ pub async fn create(
         ));
     }
 
-    let settings = load_settings_from_db(&state).await;
+    let settings = load_settings_from_db(state).await;
     let resolved_template = if let Some(ref tpl_name) = req.template {
         settings
             .ingress_templates
@@ -118,13 +133,6 @@ pub async fn create(
             Some(merged)
         }
     };
-
-    let svc_api = state.services_api(&ns)?;
-    for p in &req.paths {
-        ensure_service(&svc_api, &p.service_name, p.service_port).await?;
-    }
-
-    let api = state.ingresses_api(&ns)?;
 
     let mut labels = BTreeMap::new();
     labels.insert(
@@ -156,20 +164,12 @@ pub async fn create(
         http: Some(HTTPIngressRuleValue { paths: http_paths }),
     }];
 
-    let tls = req.tls.map(|tls_list| {
-        tls_list
-            .into_iter()
-            .map(|t| IngressTLS {
-                hosts: Some(t.hosts),
-                secret_name: t.secret_name,
-            })
-            .collect()
-    });
+    let tls = tls_from(req.tls.as_deref());
 
-    let ingress = Ingress {
+    Ok(Ingress {
         metadata: ObjectMeta {
             name: Some(req.name.clone()),
-            namespace: Some(ns.clone()),
+            namespace: Some(ns.to_string()),
             labels: Some(labels),
             annotations: effective_annotations,
             ..Default::default()
@@ -181,10 +181,25 @@ pub async fn create(
             ..Default::default()
         }),
         ..Default::default()
-    };
+    })
+}
 
+/// Create `ingress`, built from `req` by [`new_ingress`]: the Services its
+/// paths name first, where missing.
+pub(crate) async fn create_ingress(
+    state: &AppState,
+    ns: &str,
+    req: &CreateIngressRequest,
+    ingress: &Ingress,
+) -> Result<IngressDetail, AppError> {
+    let svc_api = state.services_api(ns)?;
+    for p in &req.paths {
+        ensure_service(&svc_api, &p.service_name, p.service_port).await?;
+    }
+
+    let api = state.ingresses_api(ns)?;
     let t = K8sTimer::new("ingresses", "create");
-    let created = api.create(&PostParams::default(), &ingress).await;
+    let created = api.create(&PostParams::default(), ingress).await;
     t.finish(created.is_ok());
     let created = created?;
 
@@ -194,7 +209,7 @@ pub async fn create(
         "create",
         "ingress",
         &req.name,
-        &ns,
+        ns,
         &format!("created ingress for host {host_desc}"),
         "",
     )
@@ -203,7 +218,20 @@ pub async fn create(
         tracing::warn!(error = %e, "failed to write audit log");
     }
 
-    Ok((StatusCode::CREATED, Json(ingress_detail(&created))))
+    Ok(ingress_detail(&created))
+}
+
+/// `TlsInput`s as the Ingress's `spec.tls`.
+fn tls_from(tls: Option<&[TlsInput]>) -> Option<Vec<IngressTLS>> {
+    tls.map(|tls_list| {
+        tls_list
+            .iter()
+            .map(|t| IngressTLS {
+                hosts: Some(t.hosts.clone()),
+                secret_name: t.secret_name.clone(),
+            })
+            .collect()
+    })
 }
 
 pub async fn update(
@@ -211,17 +239,27 @@ pub async fn update(
     Path((ns, name)): Path<(String, String)>,
     Json(req): Json<CreateIngressRequest>,
 ) -> Result<Json<IngressDetail>, AppError> {
-    let svc_api = state.services_api(&ns)?;
-    for p in &req.paths {
-        ensure_service(&svc_api, &p.service_name, p.service_port).await?;
-    }
+    let ingress = updated_ingress(&state, &ns, &name, &req).await?;
+    let updated = replace_ingress(&state, &ns, &name, &req, &ingress).await?;
+    Ok(Json(updated))
+}
 
-    let api = state.ingresses_api(&ns)?;
+/// The Ingress [`update`] writes: Ingress `name` in `ns` as it is now, with
+/// `req`'s rules, TLS, class and annotations in place of its own. Only reads.
+///
+/// The MCP tools check it against the workload policy before
+/// [`replace_ingress`] writes it; the REST API doesn't.
+pub(crate) async fn updated_ingress(
+    state: &AppState,
+    ns: &str,
+    name: &str,
+    req: &CreateIngressRequest,
+) -> Result<Ingress, AppError> {
+    let api = state.ingresses_api(ns)?;
     let t = K8sTimer::new("ingresses", "get");
-    let existing = api.get(&name).await;
+    let existing = api.get(name).await;
     t.finish(existing.is_ok());
-    let existing = existing?;
-    let mut ing = existing;
+    let mut ing = existing?;
 
     let http_paths: Vec<HTTPIngressPath> = req
         .paths
@@ -247,28 +285,36 @@ pub async fn update(
         http: Some(HTTPIngressRuleValue { paths: http_paths }),
     }];
 
-    let tls = req.tls.map(|tls_list| {
-        tls_list
-            .into_iter()
-            .map(|t| IngressTLS {
-                hosts: Some(t.hosts),
-                secret_name: t.secret_name,
-            })
-            .collect()
-    });
+    let tls = tls_from(req.tls.as_deref());
 
     if let Some(spec) = ing.spec.as_mut() {
-        spec.ingress_class_name = req.ingress_class;
+        spec.ingress_class_name = req.ingress_class.clone();
         spec.rules = Some(rules);
         spec.tls = tls;
     }
 
-    if let Some(meta) = Some(&mut ing.metadata) {
-        meta.annotations = req.annotations;
+    ing.metadata.annotations = req.annotations.clone();
+    Ok(ing)
+}
+
+/// Replace Ingress `name` with `ingress`, built from `req` by
+/// [`updated_ingress`] (so the write fails if the Ingress changed since): the
+/// Services its paths name first, where missing.
+pub(crate) async fn replace_ingress(
+    state: &AppState,
+    ns: &str,
+    name: &str,
+    req: &CreateIngressRequest,
+    ingress: &Ingress,
+) -> Result<IngressDetail, AppError> {
+    let svc_api = state.services_api(ns)?;
+    for p in &req.paths {
+        ensure_service(&svc_api, &p.service_name, p.service_port).await?;
     }
 
+    let api = state.ingresses_api(ns)?;
     let t = K8sTimer::new("ingresses", "replace");
-    let updated = api.replace(&name, &PostParams::default(), &ing).await;
+    let updated = api.replace(name, &PostParams::default(), ingress).await;
     t.finish(updated.is_ok());
     let updated = updated?;
 
@@ -276,8 +322,8 @@ pub async fn update(
         &state.db,
         "update",
         "ingress",
-        &name,
-        &ns,
+        name,
+        ns,
         "updated ingress",
         "",
     )
@@ -286,7 +332,7 @@ pub async fn update(
         tracing::warn!(error = %e, "failed to write audit log");
     }
 
-    Ok(Json(ingress_detail(&updated)))
+    Ok(ingress_detail(&updated))
 }
 
 pub async fn delete(

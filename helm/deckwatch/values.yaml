@@ -322,13 +322,27 @@ telemetry:
     sampler: ""
     samplerArg: ""
 
+# The key deckwatch encrypts the credentials it stores with: git tokens, AI
+# provider keys and plugin secret fields. If it changes, deckwatch can't
+# decrypt any of them, and they have to be entered again.
+#
+# With neither option set, the chart creates a Secret with a random key
+# (deckwatch-encryption-key for a release named deckwatch), and `helm upgrade`
+# keeps the key that Secret holds (the chart finds it with `lookup`). Tools
+# that render the chart without a cluster, such as `helm template` and Argo
+# CD, can't look it up and make a new key on every render: set existingSecret
+# there.
 encryptionKey:
-  # Use an existing Secret for the encryption key instead of generating one.
-  # Set to the Secret name; it must contain a key named "encryption-key".
+  # The name of a Secret in the release namespace that holds the key under
+  # "encryption-key". The chart then creates no Secret; this takes precedence
+  # over value. Recommended for production and GitOps: create the Secret with
+  # External Secrets, Sealed Secrets, SOPS or kubectl, so the key stays out of
+  # your values.
   existingSecret: ""
-  # Provide a stable encryption key value directly. Takes precedence over
-  # random generation. Required when deploying via ArgoCD (lookup is
-  # unavailable in server-side rendering, causing key regeneration on sync).
+  # The key itself, which the chart puts in its Secret. It is then in plain
+  # text in your values (with GitOps, in Git), and anyone who can read them
+  # and a copy of the database can decrypt every stored credential, so prefer
+  # existingSecret.
   value: ""
 
 database:

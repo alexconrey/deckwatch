@@ -9,7 +9,8 @@ use crate::plugin_fixture::FixturePlugin;
 
 /// Every tool an agent can see, as `tools/list` lists them with every
 /// guardrail switch on: deckwatch's own tools, the mcp-k8s tools it passes
-/// through, and the ones it replaces.
+/// through, and the ones it replaces. As 2026-07-28 clients see them, with
+/// the skill hints.
 fn every_listed_tool() -> Vec<Value> {
     let perms = McpGuardrails {
         apply_manifest_enabled: true,
@@ -17,7 +18,7 @@ fn every_listed_tool() -> Vec<Value> {
         ..Default::default()
     }
     .permissions();
-    crate::handlers::mcp::listed_tools(&perms, true)
+    crate::handlers::mcp::listed_tools(&perms, true, Skills::Served)
 }
 
 /// A `SKILL.md` for a skill named `name`.
@@ -75,6 +76,87 @@ fn the_built_in_skills_are_lint_clean_against_deckwatchs_tools() {
     for skill in built_in() {
         let issues = lint::check(skill, &tools);
         assert!(issues.is_empty(), "{}: {issues:#?}", skill.name());
+    }
+}
+
+/// mcp-k8s's safe-rollout sends an agent whose workload is already failing
+/// to its troubleshoot-workload skill, which deckwatch doesn't serve.
+/// deckwatch's copy points at troubleshoot-app instead, and is otherwise
+/// mcp-k8s's text.
+#[test]
+fn safe_rollout_points_at_troubleshoot_app() {
+    let mut library = SkillRegistry::new();
+    library.add_bundled("safe-rollout").unwrap();
+    let bundled = library.get("safe-rollout").unwrap();
+    let served = built_in()
+        .iter()
+        .find(|s| s.name() == "safe-rollout")
+        .unwrap();
+
+    // Each edit still finds its text in the skill mcp-k8s bundles.
+    for (skill, path, from, _) in LIBRARY_EDITS {
+        assert!(LIBRARY_SKILLS.contains(skill), "{skill}");
+        let text = library.get(skill).unwrap().file(path).unwrap().text();
+        assert_eq!(text.matches(from).count(), 1, "{skill}/{path}: {from:?}");
+    }
+
+    let text = served.file("SKILL.md").unwrap().text();
+    assert!(!text.contains("troubleshoot-workload"), "{text}");
+    assert!(
+        text.contains("If it's already failing, use the troubleshoot-app skill first."),
+        "{text}"
+    );
+    let original = bundled.file("SKILL.md").unwrap().text();
+    assert_eq!(
+        text,
+        original.replace(
+            "the troubleshoot-workload skill",
+            "the troubleshoot-app skill"
+        )
+    );
+    // Its other files, and its frontmatter, are mcp-k8s's.
+    for file in bundled.files().filter(|f| f.path() != "SKILL.md") {
+        assert_eq!(served.file(file.path()).unwrap().text(), file.text());
+    }
+    assert_eq!(served.files().count(), bundled.files().count());
+    assert_eq!(served.frontmatter(), bundled.frontmatter());
+}
+
+/// A skill that sends the agent to another one ("follow the gitops-builds
+/// skill") names one deckwatch serves.
+#[test]
+fn the_built_in_skills_point_only_at_served_skills() {
+    let mut pointers: Vec<(&str, &str)> = Vec::new();
+    for skill in built_in() {
+        for file in skill.files() {
+            let words: Vec<&str> = file.text().split_whitespace().collect();
+            for pair in words.windows(2) {
+                if !pair[1].starts_with("skill") {
+                    continue;
+                }
+                let name = pair[0].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                let kebab = name.contains('-')
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+                if kebab {
+                    assert!(
+                        is_built_in(name),
+                        "{}/{} points at the {name} skill, which deckwatch doesn't serve",
+                        skill.name(),
+                        file.path()
+                    );
+                    pointers.push((skill.name(), name));
+                }
+            }
+        }
+    }
+    for pointer in [
+        ("safe-rollout", "troubleshoot-app"),
+        ("troubleshoot-app", "safe-rollout"),
+        ("deploy-app", "gitops-builds"),
+    ] {
+        assert!(pointers.contains(&pointer), "{pointer:?} in {pointers:?}");
     }
 }
 
