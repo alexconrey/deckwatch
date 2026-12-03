@@ -349,12 +349,21 @@ fn namespace_enabled(settings: &NotificationSettings, ns: &str) -> bool {
     settings.namespaces.iter().any(|n| n == ns)
 }
 
+/// How much of a failed webhook's response body deckwatch reads, and how much
+/// of that it logs.
+const ERROR_BODY_READ_BYTES: usize = 4096;
+const ERROR_BODY_LOG_BYTES: usize = 512;
+
 /// POST `payload` as JSON to the webhook `url`; non-2xx is an error carrying
-/// the status and response body.
+/// the status only.
 ///
 /// The URL is left out of errors: it is a secret (Slack, Teams and similar
 /// webhook URLs carry their token in the path, where redaction can't find
-/// it), and these errors are logged.
+/// it), and these errors are logged. So is the response body: the test
+/// endpoint returns the error to its caller, and with the body in it,
+/// anyone who can set the webhook URL could read internal HTTP responses
+/// through deckwatch (#341). The start of the body is logged instead (see
+/// [`loggable_body`]).
 pub async fn post_webhook(
     http: &reqwest::Client,
     url: &str,
@@ -366,12 +375,39 @@ pub async fn post_webhook(
             crate::outbound::error_chain(&e.without_url())
         )
     })?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        anyhow::bail!("webhook returned {status}: {body}");
+    let status = resp.status();
+    if !status.is_success() {
+        let body = body_start(resp, ERROR_BODY_READ_BYTES).await;
+        tracing::warn!(
+            status = status.as_u16(),
+            body = %loggable_body(&body, url),
+            "webhook returned an error status"
+        );
+        anyhow::bail!("webhook returned {status}");
     }
     Ok(())
+}
+
+/// The first `limit` bytes of `resp`'s body, decoded lossily; the rest is
+/// never read. Whatever arrived before a read error.
+async fn body_start(mut resp: reqwest::Response, limit: usize) -> String {
+    let mut buf = Vec::new();
+    while buf.len() < limit {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    buf.truncate(limit);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// A webhook response body fit for a log line: the webhook URL (a secret,
+/// should the target echo it) and credentials in other URLs masked, control
+/// characters stripped, on one line, at most [`ERROR_BODY_LOG_BYTES`].
+fn loggable_body(body: &str, url: &str) -> String {
+    let scrubber = crate::plugin_events::SecretScrubber::new([url], "");
+    crate::plugin_events::sanitize_text(body, ERROR_BODY_LOG_BYTES, &scrubber)
 }
 
 /// Slack-compatible payload. Slack ignores unknown top-level fields, so the
