@@ -246,13 +246,15 @@ Changes merged since the last release are listed under `[Unreleased]`.
   over HTTPS, namespace-scoped Secrets), `app-status` (a health check of an
   application), `troubleshoot-app` (a failing application's workloads,
   builds and plugins), `gitops-builds` (GitOps setup, builds and build
-  failures), and mcp-k8s's `safe-rollout`. `server/discover` declares
+  failures), and mcp-k8s's `safe-rollout`, which sends a workload that is
+  already failing to `troubleshoot-app` (deckwatch doesn't serve mcp-k8s's
+  `troubleshoot-workload`). `server/discover` declares
   `resources` and the extension; `skills/list`, `skills/get`,
   `resources/directory/read`, `resources/list` and `resources/read` of
   `skill://<skill>/<path>` serve them, with `ttlMs: 60000` and `private`.
   Claude Code shows them as `<server>:<skill>`. 2025-11-25 clients don't see
   them and get the same rules in the server instructions. See
-  [docs/MCP.md](docs/MCP.md#skills). (#439, #430)
+  [docs/MCP.md](docs/MCP.md#skills). (#439, #430, #447)
 - **Plugins can ship skills.** A plugin's `metadata()` can return `skills`
   (deckwatch-plugin-sdk 0.10.2), and deckwatch serves them while the plugin
   is enabled and loaded, and drops them when it's disabled, removed or
@@ -388,9 +390,11 @@ Changes merged since the last release are listed under `[Unreleased]`.
   when the AWS RDS plugin is on. They add which skill to load for which task
   (`deploy-app` before deploying or exposing an application, ...), and
   carry mcp-k8s's guidance for its tools in a shorter form, so the whole
-  default text is about 1,500 characters. `create_application`,
-  `create_ingress`, `get_application`, `set_gitops`, `trigger_build` and
-  `update_deployment` end with a one-line pointer to their skill. (#439)
+  default text is about 1,500 characters. For 2026-07-28 clients, which can
+  load the skills, `create_application`, `create_ingress`, `get_application`,
+  `set_gitops`, `trigger_build` and `update_deployment` end with a one-line
+  pointer to their skill; 2025-11-25 clients get these tool descriptions as
+  before. (#439, #447)
 - **Failing to create a plugin's ServiceAccount is now reported**, as a
   `plugin.k8s_apply_failed` error event on the plugin's status (and in the
   provision or refresh response), instead of only a log line. On Deployment
@@ -620,9 +624,10 @@ Changes merged since the last release are listed under `[Unreleased]`.
 - deckwatch's built-in skills live in the top-level `skills/` directory and
   are embedded at build time (the Dockerfile copies it). Tests check that
   every file there is embedded, that the skills pass mcp-k8s's skill lint
-  against every tool deckwatch lists (each tool a skill names exists), and
-  that the SDK's pinned `metadata_with_skills_json` reads and serves as the
-  SDK writes it. (#439)
+  against every tool deckwatch lists (each tool a skill names exists), that
+  every skill a built-in skill points at is served, and that the SDK's
+  pinned `metadata_with_skills_json` reads and serves as the SDK writes it.
+  (#439, #447)
 - `tests/deprecated_mcp_metrics.rs` fails if mcp-k8s's deprecated metric names
   appear in `src/`, `frontend/src/` or `dashboards/`. The dashboard tests
   check that the MCP queries filter on the job variable and never mix in

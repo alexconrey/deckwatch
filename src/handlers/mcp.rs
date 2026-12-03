@@ -25,6 +25,7 @@ use super::mcp_deployments;
 use super::mcp_guardrails;
 use super::mcp_revision::{self, Reply, Route};
 use super::mcp_schema;
+use super::mcp_skills;
 use super::mcp_telemetry::{self, DeckwatchTool, RequestContext};
 use crate::audit;
 use crate::entities::applications as apps_entity;
@@ -113,7 +114,9 @@ pub async fn handle_mcp(
                     Some(response)
                 }
                 "ping" => Some(success_response(&request, serde_json::json!({}))),
-                "tools/list" => Some(handle_tools_list(&state, &request).await),
+                "tools/list" => {
+                    Some(handle_tools_list(&state, &request, mcp_skills::Skills::NotServed).await)
+                }
                 "tools/call" => Some(handle_tool_call_in(&state, &request, &ctx).await),
                 "prompts/list" => Some(handle_prompts_list(&request)),
                 "prompts/get" => Some(handle_prompts_get(&request)),
@@ -283,15 +286,18 @@ pub(super) async fn server_instructions(state: &AppState) -> Option<String> {
 // tools/list — upstream mcp-k8s tools + deckwatch-specific tools
 // ---------------------------------------------------------------------------
 
+/// `tools/list`, on either revision: `skills` says whether the client's
+/// revision serves skills.
 pub(super) async fn handle_tools_list(
     state: &AppState,
     request: &JsonRpcRequest,
+    skills: mcp_skills::Skills,
 ) -> JsonRpcResponse {
     let loaded = settings::load_settings_from_db(state).await;
     let tuning = loaded.mcp_tuning;
     let perms = mcp_permissions(&tuning);
 
-    let tools = listed_tools(&perms, loaded.agent_feedback_enabled)
+    let tools = listed_tools(&perms, loaded.agent_feedback_enabled, skills)
         .into_iter()
         .map(|t| inject_mcp_hint(t, &tuning))
         .collect::<Vec<_>>();
@@ -303,9 +309,12 @@ pub(super) async fn handle_tools_list(
 /// less the ones deckwatch doesn't serve
 /// ([`mcp_guardrails::is_unserved`]), with deckwatch's definitions of the
 /// mcp-k8s tools it replaces or serves itself, then deckwatch's own tools.
+/// Where `skills` are served, the tools in `mcp_skills::TOOL_HINTS` point at
+/// their skill.
 pub(super) fn listed_tools(
     perms: &mcp_k8s::permissions::ActionPermissions,
     agent_feedback_enabled: bool,
+    skills: mcp_skills::Skills,
 ) -> Vec<serde_json::Value> {
     let own = deckwatch_tool_definitions();
     let own_names: std::collections::HashSet<String> = own
@@ -334,11 +343,13 @@ pub(super) fn listed_tools(
     if agent_feedback_enabled {
         tools.push(agent_feedback_tool_definition());
     }
-    // Point the tools of common tasks at their skill.
+    // Point the tools of common tasks at their skill, for clients that can
+    // load it: a 2025-11-25 client would be told to load a skill it can't
+    // see.
+    if skills == mcp_skills::Skills::Served {
+        tools = tools.into_iter().map(mcp_skills::with_skill_hint).collect();
+    }
     tools
-        .into_iter()
-        .map(super::mcp_skills::with_skill_hint)
-        .collect()
 }
 
 /// deckwatch's `apply_manifest`: mcp-k8s's, with YAML accepted too. It

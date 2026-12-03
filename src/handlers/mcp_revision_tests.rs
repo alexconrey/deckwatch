@@ -190,9 +190,17 @@ async fn cacheable_list_examples() {
     assert_eq!(status, StatusCode::OK);
     assert_complete(&tools["result"]);
     assert_cache(&tools["result"], 60_000, "private");
-    // The same tools, in the same order, as on 2025-11-25.
+    // The same tools, in the same order, as on 2025-11-25, with the pointers
+    // to the skills (see skill_hints_on_2026_07_28).
     let (_, _, before) = post(&state, &[], legacy(json!(2), "tools/list", json!({}))).await;
-    assert_eq!(tools["result"]["tools"], before["result"]["tools"]);
+    let with_hints: Vec<Value> = before["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .map(crate::handlers::mcp_skills::with_skill_hint)
+        .collect();
+    assert_eq!(tools["result"]["tools"], json!(with_hints));
     assert!(tools["result"]["tools"].as_array().unwrap().len() > 100);
 
     let (status, prompts) = post_modern(&state, json!(3), "prompts/list", json!({})).await;
@@ -807,12 +815,28 @@ async fn skills_over_2026_07_28() {
         include_str!("../../skills/gitops-builds/references/build-failures.md")
     );
 
-    // mcp-k8s's safe-rollout, as the library bundles it.
+    // mcp-k8s's safe-rollout, pointing at troubleshoot-app rather than the
+    // troubleshoot-workload skill deckwatch doesn't serve; the manifest
+    // describes the edited bytes.
     let safe = skills
         .iter()
         .find(|s| s["frontmatter"]["name"] == "safe-rollout")
         .unwrap();
     assert_eq!(safe["uri"], "skill://safe-rollout/SKILL.md");
+    let (_, read) = post_modern(
+        &state,
+        json!(11),
+        "resources/read",
+        json!({"uri": "skill://safe-rollout/SKILL.md"}),
+    )
+    .await;
+    let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(text.contains("the troubleshoot-app skill"), "{text}");
+    assert!(!text.contains("troubleshoot-workload"), "{text}");
+    assert_eq!(
+        digest(text),
+        safe["resources"][0]["digest"].as_str().unwrap()
+    );
 
     // resources/list: each skill's SKILL.md; no resource templates.
     let (_, resources) = post_modern(&state, json!(6), "resources/list", json!({})).await;
@@ -851,6 +875,44 @@ async fn skills_over_2026_07_28() {
     let (status, _, resp) = post(&state, &[], legacy(json!(10), "skills/list", json!({}))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(resp["error"]["code"], -32601);
+}
+
+/// The description of a listed tool.
+fn description_of<'a>(tools: &'a Value, name: &str) -> &'a str {
+    tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("{name} isn't listed"))["description"]
+        .as_str()
+        .unwrap()
+}
+
+/// 2026-07-28 clients can load the skills, so the tools of common tasks
+/// point at theirs, after their own description and before the operator's
+/// MCP Tuning hint.
+#[tokio::test]
+async fn skill_hints_on_2026_07_28() {
+    use crate::handlers::mcp_skills::TOOL_HINTS;
+    let (_dir, state) = state().await;
+    let mut s = crate::handlers::settings::load_settings_from_db(&state).await;
+    s.mcp_tuning.deployments = Some("Deploy to team-* namespaces.".to_string());
+    crate::handlers::settings::upsert_settings_to_db_pub(&state.db, &s)
+        .await
+        .unwrap();
+    let (_, tools) = post_modern(&state, json!(1), "tools/list", json!({})).await;
+    for (tool, hint) in TOOL_HINTS {
+        let description = description_of(&tools, tool);
+        let own = description.split("\n\n[Org guidance:").next().unwrap();
+        assert!(own.ends_with(&format!(" {hint}")), "{tool}: {description}");
+    }
+    assert!(
+        description_of(&tools, "update_deployment").ends_with(
+            "load the safe-rollout skill.\n\n[Org guidance: Deploy to team-* namespaces.]"
+        ),
+        "{tools}"
+    );
 }
 
 #[test]
@@ -1016,6 +1078,31 @@ async fn legacy_requests_are_served_as_before() {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(resp, Value::Null);
+    }
+}
+
+/// 2025-11-25 clients can't load skills, so no tool description tells them
+/// to; the server instructions, which say "if your client supports MCP
+/// skills", are the only pointers they get.
+#[tokio::test]
+async fn no_skill_hints_on_2025_11_25() {
+    use crate::handlers::mcp_skills::TOOL_HINTS;
+    let (_dir, state) = state().await;
+    let header = pairs(&[("MCP-Protocol-Version", "2025-11-25")]);
+    for headers in [vec![], header] {
+        let (_, _, tools) = post(&state, &headers, legacy(json!(1), "tools/list", json!({}))).await;
+        for (tool, hint) in TOOL_HINTS {
+            let description = description_of(&tools, tool);
+            assert!(!description.contains(hint), "{tool}: {description}");
+        }
+        for tool in tools["result"]["tools"].as_array().unwrap() {
+            let description = tool["description"].as_str().unwrap_or_default();
+            assert!(
+                !description.contains("skill"),
+                "{}: {description}",
+                tool["name"]
+            );
+        }
     }
 }
 
