@@ -16,7 +16,7 @@ Deckwatch supports external plugins — compiled WASM binaries hosted in Git rep
 ### What plugins cannot do
 
 - Plugins cannot deny or block deployments (they can only add; they cannot remove or replace user-supplied values)
-- Plugins have no network or filesystem access at runtime (no WASI, no host functions) — this is intentional. Plugins are purely declarative: they receive context and return Kubernetes manifests. Operators like ACK and ESO handle the actual AWS/cloud API calls after those manifests land in the cluster.
+- Plugins have no filesystem access and no network access of their own: they run without WASI. They can make HTTP requests only through extism's HTTP host function, and only to the hosts in their `allowed_hosts` setting (none when it's empty). The one host function deckwatch adds is `now`, the current Unix time. See [WASM sandboxing](#wasm-sandboxing). Many plugins need no network at all: they receive context and return Kubernetes manifests, and operators like ACK and ESO make the cloud API calls after those manifests land in the cluster.
 - Plugins cannot read Kubernetes secrets or cluster state — all context is passed by deckwatch in the `PluginContext` struct
 
 ### Injection rules
@@ -777,13 +777,14 @@ API calls join the trace.
 
 ### WASM sandboxing
 
-Plugins run inside a `wasmtime` WASM instance with no WASI (no filesystem, no network, no host system calls). A plugin cannot:
-- Make network requests
-- Read or write files
-- Access environment variables of the deckwatch process
-- Call arbitrary host functions
+Plugins run in extism, on wasmtime, with WASI off: no filesystem, no sockets, no environment, no system clock. What a plugin can use:
 
-The only communication channel is JSON in (the `PluginContext`) and JSON out (the `PluginResult`).
+- **Its input, output and config.** JSON in (the `PluginContext`, or the provision or deprovision request) and JSON out (the `PluginResult`, or the provision or deprovision result). Config comes through `extism_pdk::config::get`: the settings entry's `config`, and for `apply()`, `provision()` and `deprovision()` also `CURRENT_TIMESTAMP` and the values of the `inherit_env_keys` and `inherit_env_file_keys` the plugin is configured with (deckwatch's own secrets are refused there).
+- **HTTP, only to `allowed_hosts`.** extism's HTTP host function (`extism_pdk::http::request`) sends a request only when its host matches one of the plugin's `allowed_hosts` patterns, such as `*.amazonaws.com`; with an empty list, every request is refused. extism checks only the first request's host and then follows redirects to any host ([#318](https://github.com/alexconrey/deckwatch/issues/318)), so `allowed_hosts` doesn't guarantee where a request ends up. Requests count toward the call's [time limit](#time-limit).
+- **The `now` host function**, imported from `extism:host/user`, which returns the current Unix time in seconds. `std::time::SystemTime::now()` panics in `wasm32-unknown-unknown`.
+- **extism's other built-in host functions**, such as plugin variables and log lines (`extism_pdk::info!` and the other level macros).
+
+A plugin cannot read or write files, open its own connections, read the deckwatch process's environment except the variables it is configured to inherit, or call any other host function. The [SDK README](https://github.com/alexconrey/deckwatch-plugin-sdk#the-sandbox) describes the sandbox in more detail.
 
 ### Supply chain
 

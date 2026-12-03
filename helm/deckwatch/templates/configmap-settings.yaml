@@ -7,9 +7,15 @@ metadata:
     {{- include "deckwatch.labels" . | nindent 4 }}
     app.kubernetes.io/component: settings
   annotations:
-    # Server-side apply from the running app claims the `settings` field; helm
-    # owns the initial seed and everything else in metadata. Rendering only
-    # the default `settings` value on install avoids clobbering runtime edits.
+    # Helm renders `settings` from settings.defaults on every install and
+    # upgrade, replacing what is there; deckwatch never writes this ConfigMap.
+    # deckwatch reads its `auth` once, at startup: settings.defaults.auth is
+    # the only switch for API authentication, and the Settings page doesn't
+    # change it. Trace queries (`tracing`) and the GitOps branch picker
+    # (`git_token_secrets`) read it too, and deckwatch seeds its settings
+    # database from it while the database has no settings. Everything else
+    # comes from the database, which the Settings page and PUT /api/settings
+    # change. "keep" leaves the ConfigMap in place on uninstall.
     "helm.sh/resource-policy": keep
 data:
   settings: |

@@ -19,6 +19,60 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **Back up the database before upgrading.** This release migrates it on
+  startup: `m20261125_000001_application_observability` adds the nullable
+  `applications.observability` column (#404). deckwatch 0.7.x then refuses
+  to start: sea-orm reports the migration as missing ("this migration has
+  been applied but its file is missing"), and the pod crash-loops. To roll
+  back without restoring the backup:
+  1. Turn OpenTelemetry injection off on every application that has it on
+     (the application's Observability tab), and wait until its workloads no
+     longer carry the `observability.deckwatch.io/otel-env` annotation (the
+     reconciler runs about every 10 seconds, and the pods restart once).
+     deckwatch has then removed the `OTEL_*` variables it set, which 0.7.x
+     doesn't know about and would leave in place.
+  2. Delete the migration's row:
+     `DELETE FROM seaql_migrations WHERE version = 'm20261125_000001_application_observability';`
+     The image has no shell, so with the chart's SQLite volume, scale
+     deckwatch to 0 and run it from a pod that mounts the `<release>-db` PVC
+     (the database is `/data/deckwatch.db`).
+  3. Deploy 0.7.x. A pod of this release that starts after step 2 records
+     the migration again.
+
+  The column can stay, since 0.7.x doesn't read it. Upgrading again later is
+  safe: the migration adds the column only if it's missing, then records
+  itself again. A settings save on 0.7.x drops the settings only this
+  release stores, the OTLP endpoints and Grafana settings under **Settings →
+  Observability** and the MCP guardrails, so check them after upgrading
+  again. (#324, #456)
+- **Authentication is set only by the Helm value `settings.defaults.auth`,
+  and `/mcp` never requires a token.** The API reads `auth` from the
+  settings ConfigMap, which the chart renders from that value, and only at
+  startup. The switch under **Settings → Authentication** is saved to the
+  database, where only the web UI reads it, to decide whether to send users
+  to Entra to sign in; the API ignores it (#360). Yet the page said
+  "Authentication is enforced" when it was on, and docs/SETTINGS.md said to
+  turn it on and restart. If you turned it on there and want the API
+  protected, set the same values under `settings.defaults.auth`, run
+  `helm upgrade` and restart deckwatch; the parts of the UI that can't send
+  the token yet (log streams, the pod terminal and port-forward, among
+  others) then fail (#359). docs/MCP.md said MCP clients need a bearer token
+  when Entra authentication is on, but `/mcp` is outside the authentication
+  layer (#361), so restrict who can reach deckwatch at the network level.
+  The Settings page, the chart's comment on the settings ConfigMap,
+  [docs/SETTINGS.md](docs/SETTINGS.md#configuring-auth),
+  [docs/AUTH.md](docs/AUTH.md) and
+  [docs/MCP.md](docs/MCP.md#authentication) now say so; the fixes wait for
+  #359. (#360, #361, #456)
+- **Run one deckwatch replica; multi-replica isn't supported yet (#397).**
+  Every replica runs the background work: GitOps polling and builds, plugin
+  reconciliation and the plugin status worker. Two replicas can start the
+  same build, a plugin change reaches only the replica that served it, and
+  an uploaded plugin exists only on the pod that received it (#394).
+  docs/REGISTRY.md and the chart's `values.yaml` suggested
+  `registry.accessMode: ReadWriteMany` or S3 storage for more replicas; they
+  no longer do. If you set `replicaCount` above 1, set it back to 1. (#397,
+  #456)
 - **If you deploy with Argo CD or `helm template`, set
   `encryptionKey.existingSecret` (or `encryptionKey.value`).** `helm upgrade`
   now keeps the encryption key the chart generated (see Fixed), but the chart
@@ -545,13 +599,13 @@ Changes merged since the last release are listed under `[Unreleased]`.
   volume the old pod still held (Multi-Attach) and the rollout never
   finished. Now the chart runs one replica with Recreate whenever it mounts
   the data volume or a registry PVC that isn't ReadWriteMany, and
-  `replicaCount` is ignored then; for more replicas, set
-  `registry.accessMode: ReadWriteMany` or use S3 storage. The chart creates
-  the same PVCs as before, and the default install renders as before. The
-  `values.yaml` comments for `database.persistence` now say that the volume
-  at `/data` also holds uploaded plugins, which are lost on restart without
-  it, and that with `database.urlFromSecret` the chart keeps the volume
-  unless `persistence.enabled` is `false`. (#442)
+  `replicaCount` is ignored then. Run one replica; multi-replica isn't
+  supported yet (#397). The chart creates the same PVCs as before, and the
+  default install renders as before. The `values.yaml` comments for
+  `database.persistence` now say that the volume at `/data` also holds
+  uploaded plugins, which are lost on restart without it, and that with
+  `database.urlFromSecret` the chart keeps the volume unless
+  `persistence.enabled` is `false`. (#442)
 - **The GitOps watcher can no longer hang for good.** Every stage of its
   cycle (polling, build monitoring, plugin and OpenTelemetry reconciliation,
   pending resources, resource gauges) now has a time limit, and so does each
@@ -674,6 +728,17 @@ Changes merged since the last release are listed under `[Unreleased]`.
 - MCP `tools/list` listed every mcp-k8s resource tool twice, and listed
   `list_clusters`, `switch_cluster` and `get_active_cluster`, which only the
   standalone mcp-k8s server serves. (#403)
+- **[docs/PLUGINS.md](docs/PLUGINS.md#wasm-sandboxing) describes the plugin
+  sandbox as it is.** It said plugins have no network access and no host
+  functions. They run without WASI, can make HTTP requests through extism's
+  HTTP host function only to the hosts in their `allowed_hosts` (which
+  extism doesn't check again on redirects, #318), and get deckwatch's `now`
+  host function besides extism's own. (#282, #456)
+- **The MCP Tuning page's hint for the global instructions says where they
+  go.** It said "via the `initialize` response". Since #437 and #439 they
+  also go out in the `server/discover` result, after deckwatch's own rules,
+  and clients may keep only the start of the instructions (Claude Code keeps
+  the first 2,048 characters), so the hint says to keep them short. (#456)
 
 ### Dependencies
 

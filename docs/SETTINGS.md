@@ -11,9 +11,12 @@ edit settings without needing to `helm upgrade` for every change.
   timestamps). See `src/entities/settings.rs`.
 - **Migration from ConfigMap:** Older installations stored settings in a
   `deckwatch-config` ConfigMap. On upgrade, existing ConfigMap settings are
-  automatically migrated to the database on first access. The ConfigMap is
-  retained by Helm for backwards compatibility but is no longer the source of
-  truth.
+  automatically migrated to the database on first access. The chart still
+  renders the ConfigMap from `settings.defaults` on every install and
+  upgrade, and it is still the source of a few settings: authentication
+  (`auth`, read once at startup; see [Configuring auth](#configuring-auth)),
+  trace queries (`tracing`) and the GitOps branch picker's token list
+  (`git_token_secrets`). Everything else comes from the database.
 
 ## Settings page sections
 
@@ -22,7 +25,7 @@ The Settings page renders a sidebar tree with the following sections:
 | Section | Sidebar ID | What it controls |
 |---------|------------|-----------------|
 | **General** | `general` | Allowed namespaces, default resource limits |
-| **Authentication** | `auth` | Entra ID tenant/client config, auth toggle |
+| **Authentication** | `auth` | Entra ID tenant/client config and toggle for the web UI's sign-in; the API ignores them (see [Configuring auth](#configuring-auth)) |
 | **AI Providers** | `ai_providers` | Server-side toggles for AI provider integrations (not browser-local) |
 | **Observability** | `observability` | Prometheus runtime toggle (`prometheus_enabled`), the OTLP endpoints for deckwatch's own telemetry (`observability`), metrics config |
 | **Templates** | `templates` | Deployment templates (CRUD, per-category defaults) |
@@ -143,19 +146,31 @@ is managed server-side in the database via the AI Providers settings section.
 These are not browser-local preferences -- they are shared across all users
 and take effect immediately.
 
-## Configuring auth (Coming Soon)
+## Configuring auth
 
-The Authentication section in the Settings page persists Entra tenant/client
-identifiers but the toggle is disabled -- the backend middleware is defined but
-not layered onto any routes. See [AUTH.md](AUTH.md) for the plumbing.
+Authentication is off by default, and the only switch the API obeys is the
+Helm value `settings.defaults.auth`. The chart renders it into the settings
+ConfigMap, and deckwatch reads it from there once, at startup. See
+[AUTH.md](AUTH.md) for the Entra app registration and the steps.
 
-To activate once ready:
+The Authentication section of the Settings page doesn't protect the API
+([#360](https://github.com/alexconrey/deckwatch/issues/360)). It saves its
+values to the database, where only the web UI reads them, after a page
+reload, to decide whether to send users to Entra to sign in. Keep them the
+same as the Helm values:
 
-1. Register a Deckwatch app in Entra ID (see AUTH.md).
-2. Fill in tenant ID, client ID, and redirect URI on the Settings page.
-3. Flip `auth.enabled = true` via the toggle.
-4. Restart the deckwatch pod so it re-reads settings at startup and layers
-   the `require_auth` middleware onto the API router.
+- With the Helm value on and the switch off, the web UI doesn't sign users
+  in, and its API calls fail with `401`.
+- With the switch on and the Helm value off, users sign in, but the API
+  still answers requests without a token.
+
+Turn the switch on before the Helm value: once the API requires a token,
+saving settings needs one too.
+
+The MCP endpoint (`/mcp`) never requires a token, whatever these settings
+say ([#361](https://github.com/alexconrey/deckwatch/issues/361)). Fixing
+both waits on the decisions in
+[#359](https://github.com/alexconrey/deckwatch/issues/359).
 
 ## Configuring notifications
 
