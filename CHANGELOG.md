@@ -564,6 +564,19 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **The deployment page's Add ingress dialog opens again.** Since July, when
+  `GET /api/ingressclasses` started returning the classes as
+  `ingress_classes` (#52), the page had read them from `classes`, so opening
+  the dialog failed with a script error and nothing appeared. It now uses
+  the Settings page's client, which is typed after the backend, and
+  preselects the cluster's default class again. The end-to-end mock served
+  both shapes, which hid the bug; it now serves only the backend's. (#352,
+  #459)
+- **Comparing Deployment revisions shows their YAML.** The dialog fetched
+  each revision's YAML through the JSON client, which can't parse the
+  `text/yaml` the API returns, so it showed a parse error and empty panes.
+  It now reads the response as text, still with the bearer token, and the
+  end-to-end mock serves `text/yaml` as the backend does. (#353, #459)
 - **`helm upgrade` no longer replaces the encryption key.** With neither
   `encryptionKey.value` nor `encryptionKey.existingSecret` set, the chart
   generated a new random key on every render, so every upgrade replaced it.

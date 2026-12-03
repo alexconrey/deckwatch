@@ -6,20 +6,6 @@ import type {
   IngressTemplate,
 } from "@/types/api";
 
-export interface IngressClassInfo {
-  name: string;
-  is_default: boolean;
-}
-
-export interface IngressClassListResponse {
-  classes: IngressClassInfo[];
-}
-
-export const ingressClassesApi = {
-  list: () =>
-    apiFetch<IngressClassListResponse>("/ingressclasses"),
-};
-
 export const ingressTemplatesApi = {
   list: () =>
     apiFetch<IngressTemplate[]>("/ingress-templates"),

@@ -4,9 +4,8 @@ import { useRouter } from "vue-router";
 import { deploymentsApi } from "@/api/deployments";
 import { deepPatch } from "@/utils/deepPatch";
 import { ingressesApi, ingressTemplatesApi } from "@/api/ingresses";
-import { ingressClassesApi } from "@/api/ingresses";
-import type { IngressClassInfo } from "@/api/ingresses";
-import type { IngressTemplate } from "@/types/api";
+import { ingressclassesApi } from "@/api/ingressclasses";
+import type { IngressClassSummary, IngressTemplate } from "@/types/api";
 import { autoscalingApi } from "@/api/autoscaling";
 import { usePolling } from "@/composables/usePolling";
 import type {
@@ -162,7 +161,7 @@ watch(selectedLogPod, () => {
 const showIngressDialog = ref(false);
 const editingIngressName = ref<string | null>(null);
 const deleteIngressName = ref<string | null>(null);
-const ingressClasses = ref<IngressClassInfo[]>([]);
+const ingressClasses = ref<IngressClassSummary[]>([]);
 const ingressClassNames = ref<string[]>([]);
 const ingressTemplates = ref<IngressTemplate[]>([]);
 const selectedIngressTemplate = ref<string | null>(null);
@@ -178,9 +177,11 @@ const ingressForm = ref({
 
 const fetchIngressClasses = async () => {
   try {
-    const res = await ingressClassesApi.list();
-    ingressClasses.value = res.classes;
-    ingressClassNames.value = res.classes.map((c) => c.name);
+    const { ingress_classes: classes } = await ingressclassesApi.list();
+    // Both lists change only once the response has been read, so a failed
+    // fetch leaves them as they were and the dialog still opens.
+    ingressClassNames.value = classes.map((c) => c.name);
+    ingressClasses.value = classes;
   } catch {
     // Non-critical; fall back to manual entry via combobox
   }

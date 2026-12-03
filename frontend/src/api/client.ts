@@ -23,9 +23,26 @@ export function pluginEventsOf(err: unknown): PluginEventReport[] {
   return err instanceof ApiError ? (err.body.plugin_events ?? []) : [];
 }
 
-export async function apiFetch<T>(
+/** Send a request to the API and parse its JSON body (none for a 204). */
+export function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
+  return request(path, options, async (response) =>
+    response.status === 204 ? (undefined as T) : ((await response.json()) as T),
+  );
+}
+
+/**
+ * {@link apiFetch} for an endpoint that answers with text, such as
+ * `text/yaml`: the body is returned as it is, never parsed as JSON. Headers,
+ * the bearer token, errors and metrics are the same as for `apiFetch`.
+ */
+export function apiFetchText(path: string, options?: RequestInit): Promise<string> {
+  return request(path, options, (response) => response.text());
+}
+
+async function request<T>(
   path: string,
-  options?: RequestInit,
+  options: RequestInit | undefined,
+  read: (response: Response) => Promise<T>,
 ): Promise<T> {
   const method = (options?.method ?? "GET").toUpperCase();
   const started = performance.now();
@@ -62,11 +79,7 @@ export async function apiFetch<T>(
       throw new ApiError(response.status, body);
     }
 
-    if (response.status === 204) {
-      return undefined as T;
-    }
-
-    return (await response.json()) as T;
+    return await read(response);
   } catch (err) {
     // Distinguish transport failures (network) from API-level 4xx/5xx so the
     // dashboard can separate "backend unreachable" from "backend rejected".
