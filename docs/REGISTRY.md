@@ -32,8 +32,9 @@ This is the simplest option for single-node or dev clusters.
 
 Layers and manifests are stored in an S3-compatible bucket. This is
 preferred for production because it decouples storage from the pod
-lifecycle, supports multi-replica deployments, and scales without
-resizing PVCs.
+lifecycle and scales without resizing PVCs. It doesn't make more than one
+deckwatch replica safe: run one replica; multi-replica isn't supported yet
+([#397](https://github.com/alexconrey/deckwatch/issues/397)).
 
 ## Enabling the registry
 
@@ -51,7 +52,7 @@ registry:
   # Filesystem-specific options
   storageSize: 10Gi
   storageClassName: ""       # empty = cluster default
-  accessMode: ReadWriteOnce  # ReadWriteMany if replicaCount > 1
+  accessMode: ReadWriteOnce  # run one deckwatch replica with any mode (#397)
 
   service:
     port: 5000               # kaniko's default port

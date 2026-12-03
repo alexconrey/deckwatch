@@ -1,5 +1,12 @@
-# Number of deckwatch pods. The chart runs one pod instead, and replaces it
-# with the Recreate strategy, whenever it mounts the data volume
+# Number of deckwatch pods. Run one replica; multi-replica isn't supported
+# yet (https://github.com/alexconrey/deckwatch/issues/397). Every replica
+# runs the background work (GitOps polling and builds, plugin reconciliation,
+# the plugin status worker), so two replicas can start the same build, a
+# plugin change reaches only the replica that served it, and an uploaded
+# plugin exists only on the pod that received it.
+#
+# The chart ignores this value and runs one pod, replaced with the Recreate
+# strategy, whenever it mounts the data volume
 # (database.persistence) or a filesystem registry whose PVC isn't
 # ReadWriteMany (registry.accessMode). A ReadWriteOnce volume attaches to one
 # node at a time, so a rolling update's new pod on another node would wait
@@ -212,8 +219,9 @@ registry:
   storageSize: 10Gi
   storageClassName: ""
   # ReadWriteOnce runs deckwatch as one pod, replaced with Recreate (see
-  # replicaCount). ReadWriteMany, if your storage class offers it, allows more
-  # replicas.
+  # replicaCount). ReadWriteMany keeps replicaCount and a rolling update, but
+  # run one replica either way; multi-replica isn't supported yet
+  # (https://github.com/alexconrey/deckwatch/issues/397).
   accessMode: ReadWriteOnce
 
   # Only used when storage=s3.
@@ -347,8 +355,9 @@ database:
   # With urlFromSecret the chart can't see the URL and goes by url above. With
   # the SQLite default left there, it keeps the volume unless enabled is false.
   # For a Postgres or MySQL URL in the Secret, the volume then holds only
-  # uploaded plugins and keeps deckwatch to one pod; set enabled to false to
-  # run more replicas, and uploaded plugins are lost on restart.
+  # uploaded plugins and keeps deckwatch to one pod. Setting enabled to false
+  # drops the volume, so uploaded plugins are lost on restart; it doesn't
+  # make more replicas safe (see replicaCount).
   persistence:
     enabled: true
     size: 1Gi
