@@ -180,14 +180,14 @@ pub fn severity_str(s: EventSeverity) -> &'static str {
 
 /// Masks the secret values the host passed to one plugin call.
 ///
-/// Built from the config the call actually received: for every field the
-/// plugin's `config_schema` marks `secret`, the value in whatever form the
-/// host passed it (today that can be the stored AES-GCM ciphertext, see
-/// deckwatch#251), plus its decryption when it decrypts, so fixing #251 can't
-/// start leaking plaintext. Values read from files (`inherit_env_file_keys`,
-/// typically workload identity tokens) are treated as secrets too. Each value
-/// is also matched in its JSON-escaped and percent-encoded forms, which is
-/// how it shows up when a plugin echoes a request body or URL.
+/// Built from the config the call received: for every field the plugin's
+/// `config_schema` marks `secret`, the value the host passed (decrypted, see
+/// deckwatch#251) and the value as stored (AES-GCM ciphertext when the
+/// plugin settings form saved it), plus the decryption of any value that
+/// decrypts. Values read from files (`inherit_env_file_keys`, typically
+/// workload identity tokens) are treated as secrets too. Each value is also
+/// matched in its JSON-escaped and percent-encoded forms, which is how it
+/// shows up when a plugin echoes a request body or URL.
 #[derive(Debug, Clone, Default)]
 pub struct SecretScrubber {
     /// Longest first, so a secret that contains another is masked whole.

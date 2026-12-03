@@ -19,6 +19,19 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **If you deploy with Argo CD or `helm template`, set
+  `encryptionKey.existingSecret` (or `encryptionKey.value`).** `helm upgrade`
+  now keeps the encryption key the chart generated (see Fixed), but the chart
+  finds it with `lookup`, which finds nothing when Argo CD or `helm template`
+  render the chart without a cluster. With neither option set, they still
+  make a new key on every render, and deckwatch can't decrypt the git tokens,
+  AI provider keys and plugin secrets it stored. To keep your current key,
+  copy it from the chart's Secret (`deckwatch-encryption-key` for a release
+  named `deckwatch`) into one of your own, under `encryption-key`, and set
+  `existingSecret` to that Secret's name. Installs managed with
+  `helm install` and `helm upgrade` need no change. Values stored under a key
+  that an earlier upgrade replaced can't be recovered; enter them again.
+  (#322, #455)
 - **MCP calls that write an Ingress or an ingress template are now checked
   against the guardrails** (see Security). With the default restrictive
   policy, `create_ingress`, `update_ingress`, `create_application` with
@@ -486,6 +499,26 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **`helm upgrade` no longer replaces the encryption key.** With neither
+  `encryptionKey.value` nor `encryptionKey.existingSecret` set, the chart
+  generated a new random key on every render, so every upgrade replaced it.
+  After the restart deckwatch couldn't decrypt any git token, AI provider key
+  or plugin secret field it had stored, and nothing said so: GitOps polling
+  fell back to anonymous access and AI features failed. The chart now keeps
+  the key its Secret already holds and generates one only when there is none.
+  With `value` or `existingSecret` set, the chart renders exactly as before.
+  The `encryptionKey` comments in `values.yaml` no longer say `value` is
+  required for Argo CD; they recommend `existingSecret`, which keeps the key
+  out of your values. See Upgrade notes. (#322, #455)
+- **Plugins get their `secret` config fields decrypted.** The plugin
+  settings form stores them encrypted, and deckwatch passed them to the
+  plugin as stored, so with an encryption key set (as the Helm chart always
+  does) every plugin got ciphertext instead of its credentials. deckwatch now
+  decrypts them for every call. A value saved unencrypted, for example
+  through MCP `update_plugin_config`, is passed as it is. A value that looks
+  encrypted but doesn't decrypt is passed as stored, and deckwatch logs a
+  warning naming the plugin and field; enter the value again. See
+  [docs/PLUGINS.md](docs/PLUGINS.md#config-field-types). (#251, #455)
 - **The plugin Marketplace loads when deckwatch is served over HTTPS.** The
   default `marketplace_url` was `http://market.deckwatch.io/catalog.json`.
   The browser fetches the catalog itself, so on an HTTPS page it blocked

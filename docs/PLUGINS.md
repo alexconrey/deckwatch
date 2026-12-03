@@ -242,12 +242,22 @@ settings page renders one control per field. Every value is stored as a string.
 | `field_type` | Control | Stored value |
 |---|---|---|
 | `string` | Text input | As entered |
-| `secret` | Masked input | Encrypted at rest |
+| `secret` | Masked input | Encrypted at rest when deckwatch has an encryption key (the Helm chart always sets one); the plugin gets the plaintext |
 | `bool` | Switch | `"true"` or `"false"` |
 | `key_value` | Text input of the JSON value (a row-per-pair editor is planned) | JSON object of string keys to string values, e.g. `{"Team":"platform"}`; empty means no pairs |
 | `select` | Dropdown of `options` | The chosen option |
 | anything else | Text input | As entered |
 
+- **`secret` values reach the plugin decrypted**, in every call except the
+  `metadata()` call that loads the plugin, which runs before deckwatch knows
+  the schema. A value saved unencrypted (through MCP `update_plugin_config`,
+  the chart's `settings.defaults`, or before an encryption key was set) is
+  passed as it is. A value that looks encrypted but doesn't decrypt is passed
+  as stored, and deckwatch logs a warning naming the plugin and field. Usually
+  the encryption key has changed since the value was saved, so enter it
+  again. Ciphertext has no marker, so an unencrypted value that happens to
+  look like it (an AWS secret access key saved through MCP, say) is warned
+  about too; saving it in the settings form stores it encrypted.
 - **`key_value` values are validated on save**, both in the UI and in MCP
   `update_plugin_config`. Anything but an object of strings is rejected with a
   400 or an error, and nothing in that save is written. Over MCP you can pass the
