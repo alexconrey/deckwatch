@@ -649,6 +649,12 @@ Changes merged since the last release are listed under `[Unreleased]`.
 - MCP `tools/list` listed every mcp-k8s resource tool twice, and listed
   `list_clusters`, `switch_cluster` and `get_active_cluster`, which only the
   standalone mcp-k8s server serves. (#403)
+- **[docs/PLUGINS.md](docs/PLUGINS.md#wasm-sandboxing) describes the plugin
+  sandbox as it is.** It said plugins have no network access and no host
+  functions. They run without WASI, can make HTTP requests through extism's
+  HTTP host function only to the hosts in their `allowed_hosts` (which
+  extism doesn't check again on redirects, #318), and get deckwatch's `now`
+  host function besides extism's own. (#282)
 
 ### Dependencies
 
