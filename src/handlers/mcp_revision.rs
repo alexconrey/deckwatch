@@ -24,7 +24,8 @@
 //! `handlers::mcp_skills`) are declared in `server/discover` and offered
 //! every 2026-07-28 request the core methods don't serve, and every
 //! `resources/read`. Like mcp-k8s, deckwatch serves them on 2026-07-28 only,
-//! so the 2025-11-25 `initialize` result is unchanged.
+//! so the 2025-11-25 `initialize` result is unchanged, and only 2026-07-28
+//! `tools/list` results point tool descriptions at skills.
 
 use axum::http::{HeaderMap, StatusCode};
 use mcp_k8s::mcp::extension::{ExtensionRequest, Extensions};
@@ -38,6 +39,7 @@ use serde_json::{json, Value};
 use super::mcp::{
     self, error_response_with, success_response, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
 };
+use super::mcp_skills::Skills;
 use super::mcp_telemetry::RequestContext;
 use crate::state::AppState;
 
@@ -199,7 +201,7 @@ pub async fn serve(
             SETTINGS_CACHE,
         )),
         "tools/list" => outcome(
-            mcp::handle_tools_list(state, request).await,
+            mcp::handle_tools_list(state, request, Skills::Served).await,
             Some(SETTINGS_CACHE),
         ),
         "tools/call" => tools_call(state, request, ctx).await,
