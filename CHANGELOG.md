@@ -44,7 +44,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   itself again. A settings save on 0.7.x drops the settings only this
   release stores, the OTLP endpoints and Grafana settings under **Settings →
   Observability** and the MCP guardrails, so check them after upgrading
-  again. (#324)
+  again. (#324, #456)
 - **Authentication is set only by the Helm value `settings.defaults.auth`,
   and `/mcp` never requires a token.** The API reads `auth` from the
   settings ConfigMap, which the chart renders from that value, and only at
@@ -63,7 +63,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   [docs/SETTINGS.md](docs/SETTINGS.md#configuring-auth),
   [docs/AUTH.md](docs/AUTH.md) and
   [docs/MCP.md](docs/MCP.md#authentication) now say so; the fixes wait for
-  #359.
+  #359. (#360, #361, #456)
 - **Run one deckwatch replica; multi-replica isn't supported yet (#397).**
   Every replica runs the background work: GitOps polling and builds, plugin
   reconciliation and the plugin status worker. Two replicas can start the
@@ -71,7 +71,8 @@ Changes merged since the last release are listed under `[Unreleased]`.
   an uploaded plugin exists only on the pod that received it (#394).
   docs/REGISTRY.md and the chart's `values.yaml` suggested
   `registry.accessMode: ReadWriteMany` or S3 storage for more replicas; they
-  no longer do. If you set `replicaCount` above 1, set it back to 1.
+  no longer do. If you set `replicaCount` above 1, set it back to 1. (#397,
+  #456)
 - **If your settings still say `http://market.deckwatch.io/catalog.json`,
   change it to `https://market.deckwatch.io/catalog.json`** (**Settings →
   Advanced → Marketplace URL**). The default is now the `https://` URL (see
@@ -654,12 +655,12 @@ Changes merged since the last release are listed under `[Unreleased]`.
   functions. They run without WASI, can make HTTP requests through extism's
   HTTP host function only to the hosts in their `allowed_hosts` (which
   extism doesn't check again on redirects, #318), and get deckwatch's `now`
-  host function besides extism's own. (#282)
+  host function besides extism's own. (#282, #456)
 - **The MCP Tuning page's hint for the global instructions says where they
   go.** It said "via the `initialize` response". Since #437 and #439 they
   also go out in the `server/discover` result, after deckwatch's own rules,
   and clients may keep only the start of the instructions (Claude Code keeps
-  the first 2,048 characters), so the hint says to keep them short.
+  the first 2,048 characters), so the hint says to keep them short. (#456)
 
 ### Dependencies
 
