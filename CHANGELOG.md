@@ -444,6 +444,22 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **The chart's rollouts no longer hang on the filesystem registry's
+  ReadWriteOnce PVC.** The chart ran one replica with the Recreate strategy
+  only while it mounted the SQLite data volume. With the registry on
+  filesystem storage and no data volume (a Postgres or MySQL `database.url`,
+  or `database.persistence.enabled: false`), it used `replicaCount` and a
+  rolling update, so a new pod scheduled on another node waited for the
+  volume the old pod still held (Multi-Attach) and the rollout never
+  finished. Now the chart runs one replica with Recreate whenever it mounts
+  the data volume or a registry PVC that isn't ReadWriteMany, and
+  `replicaCount` is ignored then; for more replicas, set
+  `registry.accessMode: ReadWriteMany` or use S3 storage. The chart creates
+  the same PVCs as before, and the default install renders as before. The
+  `values.yaml` comments for `database.persistence` now say that the volume
+  at `/data` also holds uploaded plugins, which are lost on restart without
+  it, and that with `database.urlFromSecret` the chart keeps the volume
+  unless `persistence.enabled` is `false`. (#442)
 - **The GitOps watcher can no longer hang for good.** Every stage of its
   cycle (polling, build monitoring, plugin and OpenTelemetry reconciliation,
   pending resources, resource gauges) now has a time limit, and so does each

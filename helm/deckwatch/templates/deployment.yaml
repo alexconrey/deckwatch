@@ -15,8 +15,20 @@ metadata:
 {{- if and $cache.enabled (not $cache.mountPath) }}
 {{- fail "cache.enabled needs cache.mountPath" }}
 {{- end }}
+{{- $needsRegistryVol := and .Values.registry.enabled (or (eq (default "filesystem" .Values.registry.storage) "filesystem") (not .Values.registry.storage)) }}
+{{- $needsDbVol := and .Values.database.persistence.enabled (hasPrefix "sqlite" .Values.database.url) }}
+{{- $needsCacheVol := $cache.enabled }}
+{{- /*
+One replica, replaced with Recreate, while a volume that attaches to one node
+at a time is mounted: a rolling update's new pod on another node would wait
+for the old pod's volume (Multi-Attach) and the rollout would hang. The data
+volume counts whatever its access mode, as SQLite has one writer; the
+registry's PVC counts unless it is ReadWriteMany. The cache is an emptyDir,
+one per pod, so it never counts.
+*/}}
+{{- $singlePodVol := or $needsDbVol (and $needsRegistryVol (ne (.Values.registry.accessMode | default "ReadWriteOnce") "ReadWriteMany")) }}
 spec:
-  {{- if and .Values.database.persistence.enabled (hasPrefix "sqlite" .Values.database.url) }}
+  {{- if $singlePodVol }}
   replicas: 1
   strategy:
     type: Recreate
@@ -209,9 +221,6 @@ spec:
           {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- $needsRegistryVol := and .Values.registry.enabled (or (eq (default "filesystem" .Values.registry.storage) "filesystem") (not .Values.registry.storage)) }}
-          {{- $needsDbVol := and .Values.database.persistence.enabled (hasPrefix "sqlite" .Values.database.url) }}
-          {{- $needsCacheVol := $cache.enabled }}
           {{- if or $needsRegistryVol $needsDbVol $needsExtraCa $needsCacheVol }}
           volumeMounts:
             {{- if $needsRegistryVol }}

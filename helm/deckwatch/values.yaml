@@ -1,3 +1,9 @@
+# Number of deckwatch pods. The chart runs one pod instead, and replaces it
+# with the Recreate strategy, whenever it mounts the data volume
+# (database.persistence) or a filesystem registry whose PVC isn't
+# ReadWriteMany (registry.accessMode). A ReadWriteOnce volume attaches to one
+# node at a time, so a rolling update's new pod on another node would wait
+# for the old pod's volume. Otherwise pods are replaced with a rolling update.
 replicaCount: 1
 
 image:
@@ -205,6 +211,9 @@ registry:
   # Only used when storage=filesystem.
   storageSize: 10Gi
   storageClassName: ""
+  # ReadWriteOnce runs deckwatch as one pod, replaced with Recreate (see
+  # replicaCount). ReadWriteMany, if your storage class offers it, allows more
+  # replicas.
   accessMode: ReadWriteOnce
 
   # Only used when storage=s3.
@@ -327,7 +336,19 @@ database:
     enabled: false
     secretName: ""
     key: "database-url"
-  # PVC for SQLite persistence. Only used when url starts with "sqlite://".
+  # The data volume: a PVC mounted at /data, which holds the SQLite database
+  # and uploaded plugins (/data/uploads). The chart creates and mounts it only
+  # when enabled is true and url starts with "sqlite". Without it, a SQLite
+  # database and uploaded plugins are lost when the container restarts, and
+  # an uploaded plugin fails to load until it is uploaded again; plugins from
+  # GitHub or a URL aren't affected. While the volume is mounted, the chart
+  # runs one pod and replaces it with Recreate (see replicaCount).
+  #
+  # With urlFromSecret the chart can't see the URL and goes by url above. With
+  # the SQLite default left there, it keeps the volume unless enabled is false.
+  # For a Postgres or MySQL URL in the Secret, the volume then holds only
+  # uploaded plugins and keeps deckwatch to one pod; set enabled to false to
+  # run more replicas, and uploaded plugins are lost on restart.
   persistence:
     enabled: true
     size: 1Gi
