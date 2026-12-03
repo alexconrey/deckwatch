@@ -31,7 +31,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   `allow_ingress_snippets` exception (**Settings → MCP Tuning → Kubernetes
   tool guardrails**). `create_application` now fails when its Ingress can't
   be created, and says that the application was; it used to report success.
-  The web UI and the REST API are unchanged. (#420)
+  The web UI and the REST API are unchanged. (#420, #457)
 - **If your settings still say `http://market.deckwatch.io/catalog.json`,
   change it to `https://market.deckwatch.io/catalog.json`** (**Settings →
   Advanced → Marketplace URL**). The default is now the `https://` URL (see
@@ -147,7 +147,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   mcp-k8s tools and deckwatch's ingress tools (see Security); deckwatch's
   other tools (`create_application`'s starter Deployment, plugins, GitOps)
   and its `exec_pod` aren't checked against them yet. See
-  [docs/MCP.md](docs/MCP.md#guardrails). (#403)
+  [docs/MCP.md](docs/MCP.md#guardrails). (#403, #457)
 - **The bundled Grafana dashboards need deckwatch's OTLP metrics export.**
   The MCP dashboard and the overview's AI / MCP row now read
   `mcp_server_operation_duration_seconds`, the histogram deckwatch exports
@@ -213,7 +213,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   (`allow_ingress_snippets`). `create_application` also no longer discards
   its Ingress's result, so a refused or failed Ingress no longer reports
   success. See Upgrade notes and
-  [docs/MCP.md](docs/MCP.md#guardrails). (#420)
+  [docs/MCP.md](docs/MCP.md#guardrails). (#420, #457)
 - **Plugins can't put an IAM role on a namespace's `default` ServiceAccount.**
   Every pod that doesn't name a ServiceAccount runs as `default`, and
   deckwatch would set a plugin's IRSA role on it when the plugin asked for a
