@@ -82,6 +82,22 @@ test.describe("Deployment detail: cards", () => {
     await expect(dialog).toBeHidden();
   });
 
+  test("compare revisions shows each revision's YAML (#353)", async ({ page, mockApi }) => {
+    await page.goto(WEB);
+    await card(page, "Rollout History").getByRole("button", { name: "Compare" }).click();
+    const dialog = page.getByRole("dialog").filter({ hasText: "Compare Revisions" });
+
+    // The mock serves text/yaml, as the backend does: current (7) against the one before (6).
+    const left = await mockApi.waitForRequest("GET", "/namespaces/default/deployments/web/history/7/yaml");
+    expect(left.headers.accept).toBe("text/yaml");
+    await mockApi.waitForRequest("GET", "/namespaces/default/deployments/web/history/6/yaml");
+    await expect(dialog.getByText("image: nginx:1.25", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("cpu: 250m", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("image: nginx:1.24", { exact: true })).toBeVisible();
+    await expect(dialog.getByText("5 lines differ")).toBeVisible();
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+  });
+
   test("the degraded status chip opens the diagnostics drawer, and clicking outside closes it", async ({ page }) => {
     await page.goto("/deployments/default/worker");
     const drawer = page.locator(".v-navigation-drawer").filter({ hasText: "Deployment Diagnostics" });

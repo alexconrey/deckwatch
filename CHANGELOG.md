@@ -459,6 +459,11 @@ Changes merged since the last release are listed under `[Unreleased]`.
   the Settings page's client, which is typed after the backend, and
   preselects the cluster's default class again. The end-to-end mock served
   both shapes, which hid the bug; it now serves only the backend's. (#352)
+- **Comparing Deployment revisions shows their YAML.** The dialog fetched
+  each revision's YAML through the JSON client, which can't parse the
+  `text/yaml` the API returns, so it showed a parse error and empty panes.
+  It now reads the response as text, still with the bearer token, and the
+  end-to-end mock serves `text/yaml` as the backend does. (#353)
 - **The plugin Marketplace loads when deckwatch is served over HTTPS.** The
   default `marketplace_url` was `http://market.deckwatch.io/catalog.json`.
   The browser fetches the catalog itself, so on an HTTPS page it blocked

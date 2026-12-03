@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ApiError, apiFetch } from "@/api/client";
+import { ApiError, apiFetch, apiFetchText } from "@/api/client";
 import { mockFetchOnce } from "../helpers/mockFetch";
 
 describe("apiFetch", () => {
@@ -55,5 +55,27 @@ describe("apiFetch", () => {
       "X-Custom": "yes",
     });
     expect(init?.method).toBe("POST");
+  });
+});
+
+describe("apiFetchText", () => {
+  // Not JSON: apiFetch's response.json() would throw on it (#353).
+  const yaml = "spec:\n  containers:\n    - name: web\n      image: nginx:1.25\n";
+
+  it("returns the body as it is, without parsing it as JSON", async () => {
+    const fetchMock = mockFetchOnce({ body: yaml, contentType: "text/yaml; charset=utf-8" });
+    const result = await apiFetchText("/foo/yaml", { headers: { Accept: "text/yaml" } });
+    expect(result).toBe(yaml);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/foo/yaml");
+    expect(init?.headers).toMatchObject({ "Content-Type": "application/json", Accept: "text/yaml" });
+  });
+
+  it("throws ApiError with the parsed error body on 4xx, like apiFetch", async () => {
+    mockFetchOnce({ status: 404, body: { error: "not_found", message: "revision 9 not found" } });
+    const err = (await apiFetchText("/foo/yaml").catch((e: unknown) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(404);
+    expect(err.message).toBe("revision 9 not found");
   });
 });

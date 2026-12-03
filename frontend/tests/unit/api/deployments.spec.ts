@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { deploymentsApi } from "@/api/deployments";
+import { deploymentsUxApi } from "@/api/deployments_additions";
 import { ApiError } from "@/api/client";
 import { mockFetchOnce } from "../helpers/mockFetch";
 
@@ -148,5 +149,21 @@ describe("deploymentsApi", () => {
     const [url, init] = fetchMock.mock.calls[0];
     expect(url).toBe("/api/namespaces/default/deployments/web/containers/sidecar");
     expect(init?.method).toBe("DELETE");
+  });
+});
+
+describe("deploymentsUxApi.revisionYaml", () => {
+  it("returns the revision's text/yaml body as text (#353)", async () => {
+    const yaml = "metadata:\n  labels:\n    app: web\nspec:\n  containers:\n    - image: nginx:1.24\n";
+    const fetchMock = mockFetchOnce({ body: yaml, contentType: "text/yaml; charset=utf-8" });
+    await expect(deploymentsUxApi.revisionYaml("default", "web", 6)).resolves.toBe(yaml);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/namespaces/default/deployments/web/history/6/yaml");
+    expect((init?.headers as Record<string, string>)?.Accept).toBe("text/yaml");
+  });
+
+  it("throws ApiError when the revision isn't found", async () => {
+    mockFetchOnce({ status: 404, body: { error: "not_found", message: "revision 9 not found for deployment 'web'" } });
+    await expect(deploymentsUxApi.revisionYaml("default", "web", 9)).rejects.toBeInstanceOf(ApiError);
   });
 });

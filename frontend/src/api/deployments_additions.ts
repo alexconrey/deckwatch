@@ -1,4 +1,4 @@
-import { apiFetch } from "./client";
+import { apiFetch, apiFetchText } from "./client";
 import type {
   CloneRequest,
   CloneResponse,
@@ -43,8 +43,10 @@ export const deploymentsUxApi = {
       { method: "POST", body: JSON.stringify(body) },
     ),
 
+  // The backend answers with `text/yaml`, not JSON.
   revisionYaml: (ns: string, name: string, revision: number) =>
-    apiFetch<string>(
+    apiFetchText(
       `/namespaces/${ns}/deployments/${name}/history/${revision}/yaml`,
+      { headers: { Accept: "text/yaml" } },
     ),
 };

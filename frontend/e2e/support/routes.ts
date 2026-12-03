@@ -348,10 +348,13 @@ export function installDefaultRoutes(api: MockApi, state: MockState): void {
   api.on("GET", "/namespaces/:ns/deployments/:name/history", (req) =>
     ok({ revisions: req.params.ns === "default" ? (state.history[req.params.name] ?? []) : [] }),
   );
-  api.on("GET", "/namespaces/:ns/deployments/:name/history/:rev/yaml", (req) =>
-    // apiFetch parses every response as JSON, so the YAML travels as a JSON string.
-    ok(state.revisionYaml[Number(req.params.rev)] ?? ""),
-  );
+  api.on("GET", "/namespaces/:ns/deployments/:name/history/:rev/yaml", (req) => {
+    // Raw YAML, as the backend serves it, never a JSON string.
+    const yaml = state.revisionYaml[Number(req.params.rev)];
+    return yaml === undefined
+      ? notFound(`revision ${req.params.rev} of deployment/${req.params.name}`)
+      : { body: yaml, contentType: "text/yaml; charset=utf-8" };
+  });
   api.on("POST", "/namespaces/:ns/deployments/:name/rollback", (req) => ok(findDeployment(req.params.ns, req.params.name)));
   api.on("GET", "/namespaces/:ns/deployments/:name/gitops", (req) =>
     ok(
