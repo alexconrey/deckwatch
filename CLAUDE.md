@@ -405,24 +405,31 @@ Every call, deckwatch's or mcp-k8s's, is audit-logged at the MCP choke point.
 **Skills** come from the MCP Skills extension (protocol 2026-07-28 only;
 `src/handlers/mcp_skills.rs`).
 
-- **What's served:** mcp-k8s's bundled `safe-rollout`; deckwatch's own skills
-  from the top-level `skills/` directory, embedded with `include_str!` in
-  `OWN_SKILLS` (a test fails if a file there isn't embedded); and the skills of
-  loaded plugins.
+- **What's served:** mcp-k8s's bundled `safe-rollout`, with `LIBRARY_EDITS`
+  (its pointer to mcp-k8s's `troubleshoot-workload`, which deckwatch doesn't
+  serve, goes to `troubleshoot-app`); deckwatch's own skills from the
+  top-level `skills/` directory, embedded with `include_str!` in `OWN_SKILLS`
+  (a test fails if a file there isn't embedded); and the skills of loaded
+  plugins.
 - **Checks:** the built-in skills are linted against every tool `tools/list`
-  can show. Plugin skills must be named `<plugin>-...`, can't take a built-in
-  name, and go away when the plugin is disabled. At most 100 are served.
+  can show, and every skill they point at must be served. Plugin skills must
+  be named `<plugin>-...`, can't take a built-in name, and go away when the
+  plugin is disabled. At most 100 are served.
 - **Instructions:** they open with `RULES`, `SKILL_POINTERS` and
   `KUBERNETES_TOOLS` from `mcp_skills.rs`, before the operator's guidance,
   because clients keep only the first 2,048 characters. Tests pin the order
-  and the length. Tool descriptions for common tasks point at their skill
-  (`TOOL_HINTS`).
+  and the length. On 2026-07-28 only, tool descriptions for common tasks
+  point at their skill (`TOOL_HINTS`); 2025-11-25 clients can't load skills.
 
 The mcp-k8s permissions (workload policy, `apply_manifest`, Secret values,
 privileged CSRs, secure defaults) come from the `mcp_tuning.guardrails`
 settings (`src/handlers/mcp_guardrails.rs`), read on every `tools/list` and
 `tools/call`; `tools/list` is built from them (`listed_tools()`), so it never
-lists a tool deckwatch doesn't serve. See "Guardrails" in `docs/MCP.md`.
+lists a tool deckwatch doesn't serve. Deckwatch's own ingress tools (and
+`create_application`'s Ingress) build their Ingresses and templates
+themselves, so they check them with the same workload policy
+(`mcp_guardrails::check_ingress`) before anything is written; the REST
+ingress handlers don't. See "Guardrails" in `docs/MCP.md`.
 
 ## Plugins
 

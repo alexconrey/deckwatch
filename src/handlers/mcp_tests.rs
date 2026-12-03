@@ -37,7 +37,7 @@ async fn test_tools_list_returns_all_tools() {
         params: json!({}),
     };
 
-    let resp = handle_tools_list(&state, &req).await;
+    let resp = handle_tools_list(&state, &req, mcp_skills::Skills::NotServed).await;
 
     assert!(resp.error.is_none());
     let result = resp.result.expect("should have result");
@@ -61,7 +61,7 @@ async fn test_tools_list_tool_names() {
         params: json!({}),
     };
 
-    let resp = handle_tools_list(&state, &req).await;
+    let resp = handle_tools_list(&state, &req, mcp_skills::Skills::NotServed).await;
     let result = resp.result.expect("should have result");
     let tools = result["tools"]
         .as_array()
@@ -105,7 +105,7 @@ async fn test_tools_have_input_schema() {
         params: json!({}),
     };
 
-    let resp = handle_tools_list(&state, &req).await;
+    let resp = handle_tools_list(&state, &req, mcp_skills::Skills::NotServed).await;
     let result = resp.result.expect("should have result");
     let tools = result["tools"]
         .as_array()
@@ -386,7 +386,7 @@ async fn test_update_deployment_service_account_in_schema() {
         method: "tools/list".to_string(),
         params: json!({}),
     };
-    let resp = handle_tools_list(&state, &req).await;
+    let resp = handle_tools_list(&state, &req, mcp_skills::Skills::NotServed).await;
     let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
 
     let update_tool = tools
@@ -424,7 +424,7 @@ async fn test_create_pod_service_account_in_schema() {
         method: "tools/list".to_string(),
         params: json!({}),
     };
-    let resp = handle_tools_list(&state, &req).await;
+    let resp = handle_tools_list(&state, &req, mcp_skills::Skills::NotServed).await;
     let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
 
     let create_pod = tools

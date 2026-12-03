@@ -25,6 +25,7 @@ use super::mcp_deployments;
 use super::mcp_guardrails;
 use super::mcp_revision::{self, Reply, Route};
 use super::mcp_schema;
+use super::mcp_skills;
 use super::mcp_telemetry::{self, DeckwatchTool, RequestContext};
 use crate::audit;
 use crate::entities::applications as apps_entity;
@@ -113,7 +114,9 @@ pub async fn handle_mcp(
                     Some(response)
                 }
                 "ping" => Some(success_response(&request, serde_json::json!({}))),
-                "tools/list" => Some(handle_tools_list(&state, &request).await),
+                "tools/list" => {
+                    Some(handle_tools_list(&state, &request, mcp_skills::Skills::NotServed).await)
+                }
                 "tools/call" => Some(handle_tool_call_in(&state, &request, &ctx).await),
                 "prompts/list" => Some(handle_prompts_list(&request)),
                 "prompts/get" => Some(handle_prompts_get(&request)),
@@ -283,15 +286,18 @@ pub(super) async fn server_instructions(state: &AppState) -> Option<String> {
 // tools/list — upstream mcp-k8s tools + deckwatch-specific tools
 // ---------------------------------------------------------------------------
 
+/// `tools/list`, on either revision: `skills` says whether the client's
+/// revision serves skills.
 pub(super) async fn handle_tools_list(
     state: &AppState,
     request: &JsonRpcRequest,
+    skills: mcp_skills::Skills,
 ) -> JsonRpcResponse {
     let loaded = settings::load_settings_from_db(state).await;
     let tuning = loaded.mcp_tuning;
     let perms = mcp_permissions(&tuning);
 
-    let tools = listed_tools(&perms, loaded.agent_feedback_enabled)
+    let tools = listed_tools(&perms, loaded.agent_feedback_enabled, skills)
         .into_iter()
         .map(|t| inject_mcp_hint(t, &tuning))
         .collect::<Vec<_>>();
@@ -303,9 +309,12 @@ pub(super) async fn handle_tools_list(
 /// less the ones deckwatch doesn't serve
 /// ([`mcp_guardrails::is_unserved`]), with deckwatch's definitions of the
 /// mcp-k8s tools it replaces or serves itself, then deckwatch's own tools.
+/// Where `skills` are served, the tools in `mcp_skills::TOOL_HINTS` point at
+/// their skill.
 pub(super) fn listed_tools(
     perms: &mcp_k8s::permissions::ActionPermissions,
     agent_feedback_enabled: bool,
+    skills: mcp_skills::Skills,
 ) -> Vec<serde_json::Value> {
     let own = deckwatch_tool_definitions();
     let own_names: std::collections::HashSet<String> = own
@@ -334,11 +343,13 @@ pub(super) fn listed_tools(
     if agent_feedback_enabled {
         tools.push(agent_feedback_tool_definition());
     }
-    // Point the tools of common tasks at their skill.
+    // Point the tools of common tasks at their skill, for clients that can
+    // load it: a 2025-11-25 client would be told to load a skill it can't
+    // see.
+    if skills == mcp_skills::Skills::Served {
+        tools = tools.into_iter().map(mcp_skills::with_skill_hint).collect();
+    }
     tools
-        .into_iter()
-        .map(super::mcp_skills::with_skill_hint)
-        .collect()
 }
 
 /// deckwatch's `apply_manifest`: mcp-k8s's, with YAML accepted too. It
@@ -1212,7 +1223,9 @@ struct Denial {
 ///   deckwatch intercepts): the same `ActionPermissions` mcp-k8s checks,
 ///   which turn `apply_manifest` off when the setting says so.
 ///
-/// The workload policy runs inside mcp-k8s, on the object a tool builds.
+/// The workload policy runs inside mcp-k8s, on the object a tool builds, and
+/// in deckwatch's own ingress tools, on the Ingress or ingress template they
+/// write ([`check_ingress_policy`]).
 fn guardrail(
     state: &AppState,
     perms: &mcp_k8s::permissions::ActionPermissions,
@@ -1788,6 +1801,38 @@ async fn tool_create_application(
         template_id,
     };
 
+    // The Ingress for `ingress_host` (with its ingress template's
+    // annotations) is built and checked against the guardrails first, so a
+    // call they refuse creates nothing.
+    let ingress = match args["ingress_host"].as_str() {
+        Some(host) => {
+            let ingress_req = ingresses::CreateIngressRequest {
+                name: name.to_string(),
+                host: Some(host.to_string()),
+                paths: vec![ingresses::IngressPathInput {
+                    path: "/".to_string(),
+                    path_type: Some("Prefix".to_string()),
+                    service_name: name.to_string(),
+                    service_port: 80,
+                }],
+                ingress_class: None,
+                annotations: None,
+                tls: None,
+                template: args["ingress_template"].as_str().map(|s| s.to_string()),
+            };
+            let ingress = ingresses::new_ingress(state, ns, &ingress_req)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            check_ingress_policy(state, &ingress).await.map_err(|e| {
+                format!(
+                    "The application's Ingress breaks the guardrails, so nothing was created. {e}"
+                )
+            })?;
+            Some((ingress_req, ingress))
+        }
+        None => None,
+    };
+
     let result = applications::create(
         State(state.clone()),
         axum::extract::Path(ns.to_string()),
@@ -1799,33 +1844,21 @@ async fn tool_create_application(
     // The plugins ran on the starter Deployment, if there is one.
     let (_status, Json(created)) = result;
     let (detail, plugin_events) = (created.application, created.plugin_events);
+    let text = serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())?;
+    let text = with_plugin_output(text, &plugin_events);
 
-    if let Some(host) = args["ingress_host"].as_str() {
-        let template = args["ingress_template"].as_str().map(|s| s.to_string());
-        let ingress_req = ingresses::CreateIngressRequest {
-            name: name.to_string(),
-            host: Some(host.to_string()),
-            paths: vec![ingresses::IngressPathInput {
-                path: "/".to_string(),
-                path_type: Some("Prefix".to_string()),
-                service_name: name.to_string(),
-                service_port: 80,
-            }],
-            ingress_class: None,
-            annotations: None,
-            tls: None,
-            template,
-        };
-        let _ = ingresses::create(
-            State(state.clone()),
-            axum::extract::Path(ns.to_string()),
-            Json(ingress_req),
-        )
-        .await;
+    // The application exists now: a failed Ingress fails the call, saying so.
+    if let Some((ingress_req, ingress)) = ingress {
+        if let Err(e) = ingresses::create_ingress(state, ns, &ingress_req, &ingress).await {
+            return Err(format!(
+                "Application '{name}' was created in namespace '{ns}', but its Ingress wasn't: \
+                 {e}\nDon't call create_application again: fix the cause, then create the \
+                 Ingress with create_ingress.\n\n{text}"
+            ));
+        }
     }
 
-    let text = serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())?;
-    Ok(with_plugin_output(text, &plugin_events))
+    Ok(text)
 }
 
 async fn tool_configure_gitops(
@@ -1924,15 +1957,15 @@ async fn tool_create_ingress(state: &AppState, args: &serde_json::Value) -> Resu
         template,
     };
 
-    let result = ingresses::create(
-        State(state.clone()),
-        axum::extract::Path(ns.to_string()),
-        Json(req),
-    )
-    .await
-    .map_err(|e| format!("{e}"))?;
-
-    let (_status, Json(detail)) = result;
+    // Checked with the template's annotations merged in, before the backend
+    // Service is created, so a refused Ingress leaves nothing behind.
+    let ingress = ingresses::new_ingress(state, ns, &req)
+        .await
+        .map_err(|e| format!("{e}"))?;
+    check_ingress_policy(state, &ingress).await?;
+    let detail = ingresses::create_ingress(state, ns, &req, &ingress)
+        .await
+        .map_err(|e| format!("{e}"))?;
     serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())
 }
 
@@ -1966,15 +1999,38 @@ async fn tool_update_ingress(state: &AppState, args: &serde_json::Value) -> Resu
         template: None,
     };
 
-    let result = ingresses::update(
-        State(state.clone()),
-        axum::extract::Path((ns.to_string(), name.to_string())),
-        Json(req),
-    )
-    .await
-    .map_err(|e| format!("{e}"))?;
+    // The whole Ingress as it will be written is checked, as mcp-k8s checks
+    // an update's dry-run result.
+    let ingress = ingresses::updated_ingress(state, ns, name, &req)
+        .await
+        .map_err(|e| format!("{e}"))?;
+    check_ingress_policy(state, &ingress).await?;
+    let detail = ingresses::replace_ingress(state, ns, name, &req, &ingress)
+        .await
+        .map_err(|e| format!("{e}"))?;
+    serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())
+}
 
-    serde_json::to_string_pretty(&result.0).map_err(|e| e.to_string())
+/// Check an Ingress one of deckwatch's own ingress tools is about to write
+/// against the workload policy of the guardrail settings, as mcp-k8s's own
+/// ingress tools check theirs: deckwatch builds these Ingresses itself, so
+/// mcp-k8s never sees them.
+async fn check_ingress_policy(
+    state: &AppState,
+    ingress: &k8s_openapi::api::networking::v1::Ingress,
+) -> Result<(), String> {
+    let perms = current_mcp_permissions(state).await;
+    mcp_guardrails::check_ingress(perms.workload_policy(), ingress)
+}
+
+/// [`check_ingress_policy`] for an ingress template's annotations: every
+/// Ingress created from the template, through any path, carries them.
+async fn check_ingress_template_policy(
+    state: &AppState,
+    annotations: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let perms = current_mcp_permissions(state).await;
+    mcp_guardrails::check_ingress_template(perms.workload_policy(), annotations)
 }
 
 async fn tool_list_ingress_templates(state: &AppState) -> Result<String, String> {
@@ -1998,6 +2054,7 @@ async fn tool_create_ingress_template(
     if s.ingress_templates.iter().any(|t| t.name == name) {
         return Err(format!("ingress template '{name}' already exists"));
     }
+    check_ingress_template_policy(state, &annotations).await?;
 
     if is_default {
         for t in &mut s.ingress_templates {
@@ -2040,6 +2097,11 @@ async fn tool_update_ingress_template(
     }) {
         tmpl.annotations = anns;
     }
+    // The template as it will be saved, as an update of an Ingress is
+    // checked: one that already holds what the policy refuses can't be
+    // changed (or made the default) until that's gone.
+    let annotations = tmpl.annotations.clone();
+    check_ingress_template_policy(state, &annotations).await?;
     if let Some(d) = args["is_default"].as_bool() {
         if d {
             let target_name = name.to_string();
@@ -3721,3 +3783,7 @@ mod guardrail_tool_tests;
 #[cfg(test)]
 #[path = "mcp_deployment_plugins_tests.rs"]
 mod deployment_plugins_tests;
+
+#[cfg(test)]
+#[path = "mcp_ingress_policy_tests.rs"]
+mod ingress_policy_tests;

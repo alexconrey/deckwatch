@@ -19,6 +19,32 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **If you deploy with Argo CD or `helm template`, set
+  `encryptionKey.existingSecret` (or `encryptionKey.value`).** `helm upgrade`
+  now keeps the encryption key the chart generated (see Fixed), but the chart
+  finds it with `lookup`, which finds nothing when Argo CD or `helm template`
+  render the chart without a cluster. With neither option set, they still
+  make a new key on every render, and deckwatch can't decrypt the git tokens,
+  AI provider keys and plugin secrets it stored. To keep your current key,
+  copy it from the chart's Secret (`deckwatch-encryption-key` for a release
+  named `deckwatch`) into one of your own, under `encryption-key`, and set
+  `existingSecret` to that Secret's name. Installs managed with
+  `helm install` and `helm upgrade` need no change. Values stored under a key
+  that an earlier upgrade replaced can't be recovered; enter them again.
+  (#322, #455)
+- **MCP calls that write an Ingress or an ingress template are now checked
+  against the guardrails** (see Security). With the default restrictive
+  policy, `create_ingress`, `update_ingress`, `create_application` with
+  `ingress_host`, `create_ingress_template` and `update_ingress_template`
+  refuse ingress-nginx `*-snippet` annotations, nginx configuration in
+  `nginx.ingress.kubernetes.io/*` values and injection characters in paths,
+  including annotations that come from an ingress template. If one of your
+  ingress templates holds such annotations, MCP calls that use it (or use
+  it as the default) are refused until you remove them or add the
+  `allow_ingress_snippets` exception (**Settings → MCP Tuning → Kubernetes
+  tool guardrails**). `create_application` now fails when its Ingress can't
+  be created, and says that the application was; it used to report success.
+  The web UI and the REST API are unchanged. (#420, #457)
 - **If your settings still say `http://market.deckwatch.io/catalog.json`,
   change it to `https://market.deckwatch.io/catalog.json`** (**Settings →
   Advanced → Marketplace URL**). The default is now the `https://` URL (see
@@ -131,9 +157,10 @@ Changes merged since the last release are listed under `[Unreleased]`.
     is now `mcp-k8s`.
 
   Tool errors are still JSON-RPC errors, as before. The guardrails cover the
-  mcp-k8s tools; deckwatch's own tools (`create_ingress`, `update_ingress`,
-  ingress templates, `create_application`, plugins) and its `exec_pod` aren't
-  checked against them yet. See [docs/MCP.md](docs/MCP.md#guardrails). (#403)
+  mcp-k8s tools and deckwatch's ingress tools (see Security); deckwatch's
+  other tools (`create_application`'s starter Deployment, plugins, GitOps)
+  and its `exec_pod` aren't checked against them yet. See
+  [docs/MCP.md](docs/MCP.md#guardrails). (#403, #457)
 - **The bundled Grafana dashboards need deckwatch's OTLP metrics export.**
   The MCP dashboard and the overview's AI / MCP row now read
   `mcp_server_operation_duration_seconds`, the histogram deckwatch exports
@@ -195,6 +222,22 @@ Changes merged since the last release are listed under `[Unreleased]`.
   warning for a failed notification no longer logs the whole body either.
   Webhook URLs aren't validated yet, so the endpoint still reaches internal
   addresses and reports their status code. Part of #341. (#458)
+- **MCP: deckwatch's own ingress tools skipped the workload guardrails,
+  including the ingress snippet check.** `create_ingress`, `update_ingress`,
+  `create_ingress_template`, `update_ingress_template` and
+  `create_application` with `ingress_host` build Ingresses in deckwatch's
+  own code, which mcp-k8s's workload policy never saw. So with the default
+  restrictive policy an agent could still write ingress-nginx `*-snippet`
+  annotations and nginx configuration in annotation values (the
+  IngressNightmare class), directly or through an ingress template, the
+  default one included. These tools now check the Ingress, or the
+  template's annotations, with mcp-k8s's `check_ingress` under the same
+  guardrail settings as every other MCP tool, before anything is written,
+  and a refusal names the setting that would allow it
+  (`allow_ingress_snippets`). `create_application` also no longer discards
+  its Ingress's result, so a refused or failed Ingress no longer reports
+  success. See Upgrade notes and
+  [docs/MCP.md](docs/MCP.md#guardrails). (#420, #457)
 - **Plugins can't put an IAM role on a namespace's `default` ServiceAccount.**
   Every pod that doesn't name a ServiceAccount runs as `default`, and
   deckwatch would set a plugin's IRSA role on it when the plugin asked for a
@@ -257,13 +300,15 @@ Changes merged since the last release are listed under `[Unreleased]`.
   over HTTPS, namespace-scoped Secrets), `app-status` (a health check of an
   application), `troubleshoot-app` (a failing application's workloads,
   builds and plugins), `gitops-builds` (GitOps setup, builds and build
-  failures), and mcp-k8s's `safe-rollout`. `server/discover` declares
+  failures), and mcp-k8s's `safe-rollout`, which sends a workload that is
+  already failing to `troubleshoot-app` (deckwatch doesn't serve mcp-k8s's
+  `troubleshoot-workload`). `server/discover` declares
   `resources` and the extension; `skills/list`, `skills/get`,
   `resources/directory/read`, `resources/list` and `resources/read` of
   `skill://<skill>/<path>` serve them, with `ttlMs: 60000` and `private`.
   Claude Code shows them as `<server>:<skill>`. 2025-11-25 clients don't see
   them and get the same rules in the server instructions. See
-  [docs/MCP.md](docs/MCP.md#skills). (#439, #430)
+  [docs/MCP.md](docs/MCP.md#skills). (#439, #430, #447)
 - **Plugins can ship skills.** A plugin's `metadata()` can return `skills`
   (deckwatch-plugin-sdk 0.10.2), and deckwatch serves them while the plugin
   is enabled and loaded, and drops them when it's disabled, removed or
@@ -399,9 +444,11 @@ Changes merged since the last release are listed under `[Unreleased]`.
   when the AWS RDS plugin is on. They add which skill to load for which task
   (`deploy-app` before deploying or exposing an application, ...), and
   carry mcp-k8s's guidance for its tools in a shorter form, so the whole
-  default text is about 1,500 characters. `create_application`,
-  `create_ingress`, `get_application`, `set_gitops`, `trigger_build` and
-  `update_deployment` end with a one-line pointer to their skill. (#439)
+  default text is about 1,500 characters. For 2026-07-28 clients, which can
+  load the skills, `create_application`, `create_ingress`, `get_application`,
+  `set_gitops`, `trigger_build` and `update_deployment` end with a one-line
+  pointer to their skill; 2025-11-25 clients get these tool descriptions as
+  before. (#439, #447)
 - **Failing to create a plugin's ServiceAccount is now reported**, as a
   `plugin.k8s_apply_failed` error event on the plugin's status (and in the
   provision or refresh response), instead of only a log line. On Deployment
@@ -463,6 +510,26 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **`helm upgrade` no longer replaces the encryption key.** With neither
+  `encryptionKey.value` nor `encryptionKey.existingSecret` set, the chart
+  generated a new random key on every render, so every upgrade replaced it.
+  After the restart deckwatch couldn't decrypt any git token, AI provider key
+  or plugin secret field it had stored, and nothing said so: GitOps polling
+  fell back to anonymous access and AI features failed. The chart now keeps
+  the key its Secret already holds and generates one only when there is none.
+  With `value` or `existingSecret` set, the chart renders exactly as before.
+  The `encryptionKey` comments in `values.yaml` no longer say `value` is
+  required for Argo CD; they recommend `existingSecret`, which keeps the key
+  out of your values. See Upgrade notes. (#322, #455)
+- **Plugins get their `secret` config fields decrypted.** The plugin
+  settings form stores them encrypted, and deckwatch passed them to the
+  plugin as stored, so with an encryption key set (as the Helm chart always
+  does) every plugin got ciphertext instead of its credentials. deckwatch now
+  decrypts them for every call. A value saved unencrypted, for example
+  through MCP `update_plugin_config`, is passed as it is. A value that looks
+  encrypted but doesn't decrypt is passed as stored, and deckwatch logs a
+  warning naming the plugin and field; enter the value again. See
+  [docs/PLUGINS.md](docs/PLUGINS.md#config-field-types). (#251, #455)
 - **The plugin Marketplace loads when deckwatch is served over HTTPS.** The
   default `marketplace_url` was `http://market.deckwatch.io/catalog.json`.
   The browser fetches the catalog itself, so on an HTTPS page it blocked
@@ -631,9 +698,10 @@ Changes merged since the last release are listed under `[Unreleased]`.
 - deckwatch's built-in skills live in the top-level `skills/` directory and
   are embedded at build time (the Dockerfile copies it). Tests check that
   every file there is embedded, that the skills pass mcp-k8s's skill lint
-  against every tool deckwatch lists (each tool a skill names exists), and
-  that the SDK's pinned `metadata_with_skills_json` reads and serves as the
-  SDK writes it. (#439)
+  against every tool deckwatch lists (each tool a skill names exists), that
+  every skill a built-in skill points at is served, and that the SDK's
+  pinned `metadata_with_skills_json` reads and serves as the SDK writes it.
+  (#439, #447)
 - `tests/deprecated_mcp_metrics.rs` fails if mcp-k8s's deprecated metric names
   appear in `src/`, `frontend/src/` or `dashboards/`. The dashboard tests
   check that the MCP queries filter on the job variable and never mix in
