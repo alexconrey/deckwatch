@@ -4,9 +4,9 @@
 //!
 //! deckwatch serves:
 //!
-//! - **Built-in skills:** mcp-k8s's bundled `safe-rollout`, and deckwatch's
-//!   own from the repository's top-level `skills/` directory, embedded at
-//!   build time ([`built_in`]).
+//! - **Built-in skills:** mcp-k8s's bundled `safe-rollout` (with
+//!   [`LIBRARY_EDITS`]), and deckwatch's own from the repository's top-level
+//!   `skills/` directory, embedded at build time ([`built_in`]).
 //! - **Plugin skills:** the `skills` of each loaded plugin's `metadata()`
 //!   (deckwatch-plugin-sdk 0.10.2), while the plugin is enabled and loaded.
 //!   [`check_plugin_skills`] vets them when the plugin loads, so
@@ -33,6 +33,21 @@ use crate::plugins::{EventSeverity, LoadedPlugin, PluginEvent, PluginSkill};
 
 /// The skills bundled with mcp-k8s that deckwatch serves too.
 pub const LIBRARY_SKILLS: &[&str] = &["safe-rollout"];
+
+/// deckwatch's edits to the text of mcp-k8s's bundled skills: `(skill, file,
+/// text, replacement)`.
+///
+/// safe-rollout sends an agent whose workload is already failing to
+/// mcp-k8s's troubleshoot-workload skill, which deckwatch doesn't serve:
+/// deckwatch's troubleshoot-app does that triage, and covers builds and
+/// plugins too. A test checks that each edit still finds its text, so an
+/// mcp-k8s upgrade that rewords it fails the tests.
+pub const LIBRARY_EDITS: &[(&str, &str, &str, &str)] = &[(
+    "safe-rollout",
+    "SKILL.md",
+    "the troubleshoot-workload skill",
+    "the troubleshoot-app skill",
+)];
 
 /// deckwatch's own skills: `(name, [(path in the skill, content)])`, from
 /// the repository's `skills/` directory. A test checks that every file there
@@ -93,8 +108,11 @@ pub fn built_in() -> &'static [Skill] {
         let mut skills = Vec::new();
         let mut library = SkillRegistry::new();
         for name in LIBRARY_SKILLS {
-            match library.add_bundled(name) {
-                Ok(()) => skills.extend(library.get(name).cloned()),
+            let skill = library
+                .add_bundled(name)
+                .and_then(|()| library.get(name).map(with_edits).transpose());
+            match skill {
+                Ok(skill) => skills.extend(skill),
                 Err(e) => tracing::error!(skill = name, error = %e, "built-in skill not served"),
             }
         }
@@ -107,6 +125,21 @@ pub fn built_in() -> &'static [Skill] {
         skills
     });
     &BUILT_IN
+}
+
+/// `bundled`, one of mcp-k8s's skills, with deckwatch's [`LIBRARY_EDITS`] to
+/// it.
+fn with_edits(bundled: &Skill) -> Result<Skill, mcp_k8s::skills::SkillError> {
+    let files = bundled.files().map(|file| {
+        let text = LIBRARY_EDITS
+            .iter()
+            .filter(|(skill, path, ..)| *skill == bundled.name() && *path == file.path())
+            .fold(file.text().to_string(), |text, (.., from, to)| {
+                text.replace(from, to)
+            });
+        (file.path().to_string(), text)
+    });
+    Skill::from_files(bundled.path(), files)
 }
 
 /// Whether a built-in skill has this name.
@@ -343,8 +376,9 @@ pub fn compose(plugins: &[LoadedPlugin]) -> SkillRegistry {
 }
 
 // ---------------------------------------------------------------------------
-// Prompt steering: the server instructions and tool descriptions point at the
-// skills, and keep the rules for clients without skills support.
+// Prompt steering: the server instructions and, for clients that can load
+// skills, tool descriptions point at the skills; the rules stay for clients
+// without skills support.
 // ---------------------------------------------------------------------------
 
 /// The rules at the top of the server instructions (`initialize` and
@@ -381,8 +415,20 @@ apply_manifest, if enabled, skips the policy: use it only when the user explicit
 raw manifest to be applied, after showing them the full manifest and getting their \
 confirmation.";
 
+/// Whether the client asking can load skills: deckwatch serves them on
+/// protocol revision 2026-07-28 only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skills {
+    /// 2026-07-28: the Skills extension is served.
+    Served,
+    /// 2025-11-25: no skills.
+    NotServed,
+}
+
 /// Short pointers from tool descriptions to the skill for the task, by tool
-/// name.
+/// name. Only clients that can load skills ([`Skills::Served`]) get them;
+/// the instructions' [`SKILL_POINTERS`], which every client gets, say "if
+/// your client supports MCP skills".
 pub const TOOL_HINTS: &[(&str, &str)] = &[
     (
         "create_application",

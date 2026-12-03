@@ -432,7 +432,8 @@ whose `params._meta` has `io.modelcontextprotocol/protocolVersion` is a
   workload, Service and Ingress tools refuse unknown arguments themselves.
 - **Tools offered:** `tools/list` offers the tools deckwatch serves under the
   current [guardrail settings](#guardrails), each once (`apply_manifest` only
-  while it is on), in the same order on both revisions. mcp-k8s's
+  while it is on), in the same order on both revisions. On 2026-07-28 a few
+  descriptions also point at a [skill](#steering). mcp-k8s's
   multi-cluster tools (`list_clusters`, `switch_cluster`,
   `get_active_cluster`) aren't offered: only the standalone mcp-k8s server
   serves them, and a deckwatch instance manages the cluster it runs in.
@@ -448,7 +449,7 @@ whose `params._meta` has `io.modelcontextprotocol/protocolVersion` is a
 | Method | Result | Caching hints |
 |---|---|---|
 | `server/discover` | `supportedVersions` (`2026-07-28`, `2025-11-25`), `capabilities` (`tools`, `prompts`, `resources`, and `extensions` with `io.modelcontextprotocol/skills: {"directoryRead": true}`), `instructions` | `ttlMs: 60000`, `private` |
-| `tools/list` | The same tools as on 2025-11-25 | `ttlMs: 60000`, `private` |
+| `tools/list` | The same tools as on 2025-11-25; six descriptions end with a pointer to their skill (see [Steering](#steering)) | `ttlMs: 60000`, `private` |
 | `tools/call` | A tool that runs and fails, or that a guardrail refuses, is a result with `isError: true` and the message as its text, so the agent sees why | none |
 | `prompts/list`, `prompts/get` | The two prompts | `prompts/list`: `ttlMs: 300000`, `public` |
 | `skills/list`, `skills/get`, `resources/directory/read` | The [Skills](#skills) extension: each skill's frontmatter and a manifest of its files (SHA-256 digests and sizes), and its directories | `ttlMs: 60000`, `private` |
@@ -570,7 +571,7 @@ instructions.
 | `app-status` | A health check of an application: its workloads and pods, recent events, builds, plugin health, ingress reachability and resource use |
 | `troubleshoot-app` | An application is failing: its workloads, builds or plugins (their events, and the Problems view). Read-only, ending in a root cause and a proposed fix |
 | `gitops-builds` | Setting up GitOps, triggering and watching builds, reading build logs, fixing common build failures |
-| `safe-rollout` | Changing a running workload (image, environment, configuration, resources, probes) with a pre-flight check, a watched rollout and a rollback plan. It comes with mcp-k8s |
+| `safe-rollout` | Changing a running workload (image, environment, configuration, resources, probes) with a pre-flight check, a watched rollout and a rollback plan. It comes with mcp-k8s; deckwatch's copy sends a workload that is already failing to `troubleshoot-app`, since deckwatch doesn't serve mcp-k8s's `troubleshoot-workload` |
 
 The skills name only tools deckwatch serves, and grant nothing: every call
 still goes through the [guardrails](#guardrails), the namespace allowlist and
@@ -626,11 +627,13 @@ The server instructions, which every client gets, keep deckwatch's rules
 (check metrics before raising limits, HTTPS for GitOps, Secrets are
 namespace-scoped, no hand-made IRSA annotations) and point at the matching
 skill: `deploy-app` before deploying or exposing an application, `app-status`
-for a health check of an application, and so on. A few tool
+for a health check of an application, and so on, for clients that support
+MCP skills. On 2026-07-28, where the skills are served, a few tool
 descriptions do the same: `create_application` and `create_ingress` point at
 `deploy-app`, `get_application` at `app-status` and `troubleshoot-app`,
 `set_gitops` and `trigger_build` at `gitops-builds`, and `update_deployment`
-at `safe-rollout`.
+at `safe-rollout`. Clients on 2025-11-25 can't load skills, so their tool
+descriptions don't mention them.
 
 Clients may cut long instructions: Claude Code keeps the first 2,048
 characters of each server's instructions by default. Deckwatch's rules and
