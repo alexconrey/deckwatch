@@ -1784,11 +1784,15 @@ struct BuiltManifest {
 
 /// Build the extism manifest for a call. `runtime_config` adds
 /// `CURRENT_TIMESTAMP` and the inherited env vars and files; `metadata()`
-/// runs with the static config only, as it always has.
+/// runs with the static config only, as it always has. Fields the plugin's
+/// `config_schema` marks `secret` are decrypted with `encryption_key` (see
+/// [`decrypt_secret_field`]); the `metadata()` call that loads the plugin
+/// runs before deckwatch knows its schema, so it gets them as stored.
 fn build_manifest(
     plugin: &LoadedPlugin,
     runtime_config: bool,
     timeout: Option<Duration>,
+    encryption_key: &str,
 ) -> BuiltManifest {
     // as_slice() borrows the Arc<Vec<u8>>; Wasm::data copies the bytes into
     // its own Vec. The Arc keeps cloning a LoadedPlugin cheap.
@@ -1804,6 +1808,18 @@ fn build_manifest(
     // values live here, not in deckwatch core. Plugins read these via
     // `extism_pdk::config::get("KEY")`.
     manifest.config.extend(plugin.config.clone());
+    for field in &plugin.metadata.config_schema {
+        if field.field_type != ConfigFieldType::Secret {
+            continue;
+        }
+        if let Some(value) = manifest.config.get_mut(&field.key) {
+            if let Some(plain) =
+                decrypt_secret_field(&plugin.name, &field.key, value, encryption_key)
+            {
+                *value = plain;
+            }
+        }
+    }
 
     let mut file_keys = Vec::new();
     let mut refused = Vec::new();
@@ -1865,8 +1881,42 @@ fn build_manifest(
     }
 }
 
+/// The plaintext of a `secret` config field's stored value, or `None` to pass
+/// the stored value as it is. The plugin settings form stores these fields
+/// encrypted when deckwatch has an encryption key; MCP
+/// `update_plugin_config`, the chart's `settings.defaults` and saves made
+/// without a key store them as typed, and those pass through. A value with
+/// the form of ciphertext that doesn't decrypt was most likely encrypted
+/// under another key, so that is logged (without the value).
+fn decrypt_secret_field(
+    plugin: &str,
+    key: &str,
+    stored: &str,
+    encryption_key: &str,
+) -> Option<String> {
+    if encryption_key.is_empty() {
+        return None;
+    }
+    match crate::crypto::decrypt(encryption_key, stored) {
+        Ok(plain) => Some(plain),
+        Err(e) => {
+            if crate::crypto::looks_encrypted(stored) {
+                tracing::warn!(
+                    plugin = %plugin,
+                    config_key = %key,
+                    error = %e,
+                    "plugin config: a secret field didn't decrypt, so the plugin gets the stored value; \
+                     if it was saved encrypted, DECKWATCH_ENCRYPTION_KEY has changed since: enter it again"
+                );
+            }
+            None
+        }
+    }
+}
+
 /// The scrubber for a call: every value passed for a `secret` field of the
-/// plugin's config schema, plus file-sourced values.
+/// plugin's config schema and the stored value it came from (ciphertext when
+/// the settings form saved it), plus file-sourced values.
 fn secret_scrubber(plugin: &LoadedPlugin, built: &BuiltManifest, key: &str) -> SecretScrubber {
     let secret_keys = plugin
         .metadata
@@ -1874,10 +1924,12 @@ fn secret_scrubber(plugin: &LoadedPlugin, built: &BuiltManifest, key: &str) -> S
         .iter()
         .filter(|f| f.field_type == ConfigFieldType::Secret)
         .map(|f| f.key.as_str());
-    let values = secret_keys
+    let passed = secret_keys
+        .clone()
         .chain(built.file_keys.iter().map(String::as_str))
         .filter_map(|k| built.config.get(k));
-    SecretScrubber::new(values, key)
+    let stored = secret_keys.filter_map(|k| plugin.config.get(k));
+    SecretScrubber::new(passed.chain(stored), key)
 }
 
 /// What extism did with a call.
@@ -2095,6 +2147,7 @@ fn call_export<T: PluginOutput>(
             plugin,
             export != Export::Metadata,
             call.telemetry.call_timeout(),
+            call.telemetry.encryption_key(),
         );
         let scrubber = secret_scrubber(plugin, &built, call.telemetry.encryption_key());
 

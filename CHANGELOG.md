@@ -476,6 +476,15 @@ Changes merged since the last release are listed under `[Unreleased]`.
   The `encryptionKey` comments in `values.yaml` no longer say `value` is
   required for Argo CD; they recommend `existingSecret`, which keeps the key
   out of your values. See Upgrade notes. (#322)
+- **Plugins get their `secret` config fields decrypted.** The plugin
+  settings form stores them encrypted, and deckwatch passed them to the
+  plugin as stored, so with an encryption key set (as the Helm chart always
+  does) every plugin got ciphertext instead of its credentials. deckwatch now
+  decrypts them for every call. A value saved unencrypted, for example
+  through MCP `update_plugin_config`, is passed as it is. A value that looks
+  encrypted but doesn't decrypt is passed as stored, and deckwatch logs a
+  warning naming the plugin and field; enter the value again. See
+  [docs/PLUGINS.md](docs/PLUGINS.md#config-field-types). (#251)
 - **The plugin Marketplace loads when deckwatch is served over HTTPS.** The
   default `marketplace_url` was `http://market.deckwatch.io/catalog.json`.
   The browser fetches the catalog itself, so on an HTTPS page it blocked

@@ -88,6 +88,17 @@ pub fn decrypt(key_str: &str, encrypted: &str) -> Result<String, String> {
     String::from_utf8(plaintext).map_err(|e| format!("decrypted bytes are not valid UTF-8: {e}"))
 }
 
+/// Whether `value` has the form of [`encrypt`]'s output: standard base64 of
+/// a 12-byte nonce, then the ciphertext and a 16-byte GCM tag. Ciphertext
+/// carries no marker, so a plaintext of that form (an AWS secret access key,
+/// say) passes too: this rules values out, it doesn't prove they're
+/// encrypted.
+pub fn looks_encrypted(value: &str) -> bool {
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .is_ok_and(|raw| raw.len() >= 12 + 16)
+}
+
 /// Lowercase hex encoding, e.g. for SHA-256 digests (`shasum -a 256` format).
 ///
 /// sha2 0.11's digest output no longer implements `LowerHex`, so the old
@@ -179,6 +190,34 @@ mod tests {
         let enc = encrypt(key, "").unwrap();
         let dec = decrypt(key, &enc).unwrap();
         assert_eq!(dec, "");
+    }
+
+    #[test]
+    fn looks_encrypted_accepts_every_ciphertext() {
+        for plaintext in ["", "x", "sk-ant-api03-super-secret-key"] {
+            assert!(
+                looks_encrypted(&encrypt("k", plaintext).unwrap()),
+                "{plaintext:?}"
+            );
+        }
+        for (_, encrypted) in KAT_VECTORS {
+            assert!(looks_encrypted(encrypted));
+        }
+    }
+
+    #[test]
+    fn looks_encrypted_rules_out_typical_plaintext() {
+        for value in [
+            "",
+            "hunter2",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "https://vault.example.com:8200",
+            "dG9vc2hvcnQ=", // base64, but shorter than a nonce and a tag
+        ] {
+            assert!(!looks_encrypted(value), "{value:?}");
+        }
+        // Base64 of at least 28 bytes passes, encrypted or not.
+        assert!(looks_encrypted("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
     }
 
     // Known-answer vectors produced by `encrypt` as built from main before
