@@ -194,7 +194,7 @@ Changes merged since the last release are listed under `[Unreleased]`.
   credentials in URLs masked. It reads no more than 4 KB of it, and the
   warning for a failed notification no longer logs the whole body either.
   Webhook URLs aren't validated yet, so the endpoint still reaches internal
-  addresses and reports their status code. Part of #341.
+  addresses and reports their status code. Part of #341. (#458)
 - **Plugins can't put an IAM role on a namespace's `default` ServiceAccount.**
   Every pod that doesn't name a ServiceAccount runs as `default`, and
   deckwatch would set a plugin's IRSA role on it when the plugin asked for a
