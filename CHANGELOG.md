@@ -655,6 +655,11 @@ Changes merged since the last release are listed under `[Unreleased]`.
   HTTP host function only to the hosts in their `allowed_hosts` (which
   extism doesn't check again on redirects, #318), and get deckwatch's `now`
   host function besides extism's own. (#282)
+- **The MCP Tuning page's hint for the global instructions says where they
+  go.** It said "via the `initialize` response". Since #437 and #439 they
+  also go out in the `server/discover` result, after deckwatch's own rules,
+  and clients may keep only the start of the instructions (Claude Code keeps
+  the first 2,048 characters), so the hint says to keep them short.
 
 ### Dependencies
 
