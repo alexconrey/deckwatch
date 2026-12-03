@@ -124,6 +124,19 @@ test.describe("Deployment detail: ingress", () => {
     await expect(dialog).toBeHidden();
   });
 
+  test("add offers the cluster's ingress classes and preselects the default one (#352)", async ({ page, mockApi, mockState }) => {
+    // No default template, so the class comes from GET /ingressclasses alone.
+    mockState.ingressTemplates = mockState.ingressTemplates.map((t) => ({ ...t, is_default: false }));
+    await page.goto(WEB);
+    await card(page, "Ingresses").getByRole("button", { name: "Add" }).click();
+    await mockApi.waitForRequest("GET", "/ingressclasses");
+    const dialog = page.getByRole("dialog").filter({ hasText: "Add Ingress" });
+    await expect(dialog.getByRole("combobox", { name: "Ingress Class" })).toHaveValue("alb");
+
+    const menu = await openMenu(dialog, "Ingress Class");
+    await expect(menu.getByRole("option")).toHaveText(["alb", "nginx"]);
+  });
+
   test("the class combobox accepts a typed value and the path type select works", async ({ page, mockApi }) => {
     await page.goto(WEB);
     await card(page, "Ingresses").getByRole("button", { name: "Add" }).click();

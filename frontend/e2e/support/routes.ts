@@ -585,14 +585,8 @@ export function installDefaultRoutes(api: MockApi, state: MockState): void {
   api.on("POST", "/namespaces/:ns/ingresses", (req) => created(ingressFromBody(req.params.ns, req.body as never)));
   api.on("PUT", "/namespaces/:ns/ingresses/:name", (req) => ok(ingressFromBody(req.params.ns, req.body as never)));
   api.on("DELETE", "/namespaces/:ns/ingresses/:name", () => noContent());
-  // The deployment page's ingress dialog reads `classes`; Settings reads
-  // `ingress_classes` (the backend shape). Serve both.
-  api.on("GET", "/ingressclasses", () =>
-    ok({
-      ingress_classes: state.ingressClasses,
-      classes: state.ingressClasses.map((c) => ({ name: c.name, is_default: c.is_default })),
-    }),
-  );
+  // Only the backend's shape, so a page that reads another field fails here.
+  api.on("GET", "/ingressclasses", () => ok({ ingress_classes: state.ingressClasses }));
   api.on("POST", "/ingressclasses", (req) => created({ parameters: null, is_default: false, ...(req.body as object) }));
   api.on("GET", "/ingressclasses/:name", (req) => {
     const c = state.ingressClasses.find((x) => x.name === req.params.name);

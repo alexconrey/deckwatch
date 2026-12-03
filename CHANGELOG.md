@@ -452,6 +452,13 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **The deployment page's Add ingress dialog opens again.** Since July, when
+  `GET /api/ingressclasses` started returning the classes as
+  `ingress_classes` (#52), the page had read them from `classes`, so opening
+  the dialog failed with a script error and nothing appeared. It now uses
+  the Settings page's client, which is typed after the backend, and
+  preselects the cluster's default class again. The end-to-end mock served
+  both shapes, which hid the bug; it now serves only the backend's. (#352)
 - **The plugin Marketplace loads when deckwatch is served over HTTPS.** The
   default `marketplace_url` was `http://market.deckwatch.io/catalog.json`.
   The browser fetches the catalog itself, so on an HTTPS page it blocked
