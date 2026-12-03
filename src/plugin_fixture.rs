@@ -33,6 +33,11 @@ pub enum Behavior {
     /// Log the call's input at info level through the PDK, then return
     /// `output`. Lets a test see exactly what the host sent.
     LogInputThenOutput(String),
+    /// Read config `key` (the PDK's `config::get`) and log its value at info
+    /// level, then return `output`. Lets a test see what the plugin got for
+    /// a config field. The value must not be empty: extism hands the plugin
+    /// an empty value as a missing one, which can't be logged.
+    LogConfigThenOutput { key: String, output: String },
     /// Return `output` if the call's input contains `needle`, and `{}`
     /// otherwise: a plugin that acts only on the Deployments that opt in,
     /// with `needle` an annotation as the host serializes it
@@ -146,6 +151,14 @@ impl FixturePlugin {
                         "    (call $log_info (call $put_input))\n    (call $output_set (call $put (i32.const {at}) (i32.const {len})) (i64.const {len}))\n    (i32.const 0)"
                     );
                 }
+                Behavior::LogConfigThenOutput { key, output } => {
+                    let (key_at, key_len) = place(key, &mut data);
+                    let (at, len) = place(output, &mut data);
+                    let _ = writeln!(
+                        body,
+                        "    (call $log_info (call $config_get (call $put (i32.const {key_at}) (i32.const {key_len}))))\n    (call $output_set (call $put (i32.const {at}) (i32.const {len})) (i64.const {len}))\n    (i32.const 0)"
+                    );
+                }
                 Behavior::OutputIfInputContains { needle, output } => {
                     let (needle_at, needle_len) = place(needle, &mut data);
                     let (at, len) = place(output, &mut data);
@@ -183,6 +196,7 @@ impl FixturePlugin {
   (import "extism:host/env" "log_error" (func $log_error (param i64)))
   (import "extism:host/env" "input_length" (func $input_length (result i64)))
   (import "extism:host/env" "input_load_u8" (func $input_load_u8 (param i64) (result i32)))
+  (import "extism:host/env" "config_get" (func $config_get (param i64) (result i64)))
   (memory 1)
 {data}
   ;; Copy `len` bytes at `src` in this module's memory into a fresh extism

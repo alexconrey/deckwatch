@@ -340,8 +340,9 @@ fn secret_values_are_masked_in_every_form() {
     );
 }
 
-/// Today the host passes secret fields as stored ciphertext (#251); once
-/// that's fixed it will pass plaintext. Both forms are masked.
+/// The host builds the scrubber from a secret field's stored value, which is
+/// ciphertext when the settings form saved it, as well as from the plaintext
+/// it passed the plugin (#251). Both forms are masked.
 #[test]
 fn encrypted_secret_values_are_masked_as_ciphertext_and_plaintext() {
     let key = "test-encryption-key";

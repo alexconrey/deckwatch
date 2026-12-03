@@ -249,8 +249,8 @@ fn secret_plugin(behavior: Behavior, stored: &str) -> LoadedPlugin {
     plugin
 }
 
-/// Whatever form the host passed the secret in (plaintext, or ciphertext
-/// while #251 is open) is masked in every event field.
+/// The secret is masked in every event field, as the plugin got it and as it
+/// is stored (plaintext, or ciphertext when the settings form saved it).
 #[test]
 fn secret_config_values_are_masked_wherever_the_plugin_echoes_them() {
     let key = "fixture-encryption-key";
@@ -270,6 +270,107 @@ fn secret_config_values_are_masked_wherever_the_plugin_echoes_them() {
         assert!(!all.contains(&ciphertext), "{all}");
         assert!(all.contains(SECRET_MASK), "{all}");
     }
+}
+
+const FIXTURE_KEY: &str = "fixture-encryption-key";
+
+/// A plugin that logs what it got for `AWS_SECRET_ACCESS_KEY`, stored as
+/// `stored`, and the telemetry for deckwatch running with `encryption_key`.
+fn secret_logging_plugin(stored: &str, encryption_key: &str) -> (LoadedPlugin, PluginTelemetry) {
+    let behavior = Behavior::LogConfigThenOutput {
+        key: "AWS_SECRET_ACCESS_KEY".into(),
+        output: "{}".into(),
+    };
+    let t = PluginTelemetry::with_options(encryption_key, None, EventRateLimiter::default());
+    (secret_plugin(behavior, stored), t)
+}
+
+/// What the fixture plugin logged (`extism::pdk` lines).
+fn plugin_logs(events: &[crate::plugin_fixture::capture::CapturedEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter(|e| e.target == "extism::pdk")
+        .map(|e| e.message.as_str())
+        .collect()
+}
+
+/// deckwatch's own warnings about the plugin's config.
+fn config_warnings(
+    events: &[crate::plugin_fixture::capture::CapturedEvent],
+) -> Vec<&crate::plugin_fixture::capture::CapturedEvent> {
+    events
+        .iter()
+        .filter(|e| e.target == "deckwatch::plugins" && e.level == tracing::Level::WARN)
+        .collect()
+}
+
+/// The settings form stores `secret` fields encrypted; the plugin gets the
+/// plaintext (#251).
+#[test]
+fn a_secret_field_reaches_the_plugin_decrypted() {
+    let ciphertext = crate::crypto::encrypt(FIXTURE_KEY, "wJalrXUtnFEMI").unwrap();
+    let (plugin, t) = secret_logging_plugin(&ciphertext, FIXTURE_KEY);
+    let (outcome, events) = capture(|| apply_with(&plugin, &t));
+    assert!(outcome.result.is_some(), "{:?}", outcome.events);
+    assert_eq!(plugin_logs(&events), vec!["wJalrXUtnFEMI"]);
+    assert!(config_warnings(&events).is_empty(), "{events:#?}");
+}
+
+/// MCP `update_plugin_config` and the chart's `settings.defaults` store a
+/// secret as typed, and so does the settings form without an encryption key:
+/// the plugin gets it unchanged, with nothing logged.
+#[test]
+fn a_secret_field_that_is_not_encrypted_reaches_the_plugin_unchanged() {
+    let ciphertext = crate::crypto::encrypt(FIXTURE_KEY, "wJalrXUtnFEMI").unwrap();
+    for (stored, encryption_key) in [
+        ("s3cr3t-value", FIXTURE_KEY),
+        // No key: nothing is decrypted, whatever the value looks like.
+        (ciphertext.as_str(), ""),
+    ] {
+        let (plugin, t) = secret_logging_plugin(stored, encryption_key);
+        let (_, events) = capture(|| apply_with(&plugin, &t));
+        assert_eq!(plugin_logs(&events), vec![stored], "{stored:?}");
+        assert!(config_warnings(&events).is_empty(), "{events:#?}");
+    }
+}
+
+/// Ciphertext from another key (the key changed after it was saved): the
+/// plugin gets the stored value, and deckwatch warns, naming the plugin and
+/// field but not the value.
+#[test]
+fn a_secret_field_that_does_not_decrypt_reaches_the_plugin_as_stored_with_a_warning() {
+    let stale = crate::crypto::encrypt("an-earlier-key", "wJalrXUtnFEMI").unwrap();
+    let (plugin, t) = secret_logging_plugin(&stale, FIXTURE_KEY);
+    let (outcome, events) = capture(|| apply_with(&plugin, &t));
+    assert!(outcome.result.is_some(), "{:?}", outcome.events);
+    assert_eq!(plugin_logs(&events), vec![stale.as_str()]);
+
+    let warnings = config_warnings(&events);
+    assert_eq!(warnings.len(), 1, "{events:#?}");
+    let warning = warnings[0];
+    assert!(
+        warning.message.contains("didn't decrypt"),
+        "{}",
+        warning.message
+    );
+    assert_eq!(warning.fields["plugin"], "aws");
+    assert_eq!(warning.fields["config_key"], "AWS_SECRET_ACCESS_KEY");
+    let logged = format!("{} {:?}", warning.message, warning.fields);
+    assert!(!logged.contains(&stale), "{logged}");
+    assert!(!logged.contains("wJalrXUtnFEMI"), "{logged}");
+}
+
+/// Only fields the schema marks `secret` are decrypted.
+#[test]
+fn only_secret_fields_are_decrypted() {
+    let ciphertext = crate::crypto::encrypt(FIXTURE_KEY, "us-west-2").unwrap();
+    let mut plugin = secret_plugin(Behavior::output("{}"), "s3cr3t-value");
+    plugin
+        .config
+        .insert("AWS_REGION".into(), ciphertext.clone());
+    let built = build_manifest(&plugin, true, None, FIXTURE_KEY);
+    assert_eq!(built.config["AWS_REGION"], ciphertext);
+    assert_eq!(built.manifest.config["AWS_REGION"], ciphertext);
 }
 
 #[test]

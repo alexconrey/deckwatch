@@ -734,7 +734,7 @@ pub(super) async fn listed_definitions(state: &AppState) -> BTreeMap<String, Val
         method: "tools/list".to_string(),
         params: json!({}),
     };
-    let resp = handle_tools_list(state, &req).await;
+    let resp = handle_tools_list(state, &req, mcp_skills::Skills::NotServed).await;
     let mut defs = BTreeMap::new();
     let tools = resp.result.unwrap()["tools"].as_array().unwrap().clone();
     // Listed only when agent feedback is enabled in settings.
