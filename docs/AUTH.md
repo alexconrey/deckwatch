@@ -1,17 +1,20 @@
 # Microsoft Entra Authentication
 
-Deckwatch ships with **foundation-only** OIDC plumbing for Microsoft Entra
-(formerly Azure AD). The Rust middleware, JWKS cache, and frontend composable
-are all in place, but the `require_auth` middleware is **not applied to any
-routes by default**. This document explains how to activate it.
+Deckwatch can require a Microsoft Entra (formerly Azure AD) ID token on its
+API. It's off by default
+([#359](https://github.com/alexconrey/deckwatch/issues/359)). The
+`require_auth` middleware in `src/auth.rs` is layered on the private API
+(`/api/*` except the public routes listed under
+[What it doesn't cover](#what-it-doesnt-cover)) and on the registry page's
+API (`/api/registry/*`); with authentication off it lets every request
+through.
 
-## Why plumbing-only?
-
-- Zero-risk of accidentally locking operators out during install.
-- Lets teams pre-configure tenant/client IDs via the Settings UI and stage
-  the change before enforcement.
-- Allows the auth code path to be exercised in staging (`enabled=false`
-  behaves as a pass-through no-op) before flipping on in prod.
+The only switch the API obeys is the Helm value `settings.defaults.auth`.
+The **Settings → Authentication** switch doesn't protect the API
+([#360](https://github.com/alexconrey/deckwatch/issues/360)), and the MCP
+endpoint, `/mcp`, never requires a token
+([#361](https://github.com/alexconrey/deckwatch/issues/361)). See
+[Turning it on](#turning-it-on).
 
 ## Entra app registration
 
@@ -33,33 +36,31 @@ routes by default**. This document explains how to activate it.
    - Delegated `openid`, `profile`, `email`, `User.Read`.
    - Grant admin consent.
 
-5. Copy **Tenant ID** and **Application (client) ID** into the Settings page
-   in deckwatch. Leave `enabled` off until you're ready to enforce.
+5. Note the **Directory (tenant) ID** and **Application (client) ID** for
+   [Turning it on](#turning-it-on).
 
 ## Flow diagram
 
+The web UI uses the implicit ID-token flow: Entra returns the ID token to
+the browser, which sends it to the API as a bearer token. There is no
+server-side code exchange.
+
 ```
-Browser                        Deckwatch backend           Entra ID
-   |                                  |                       |
-   |-- GET / (no token) ------------->|                       |
-   |<-- 401 unauthorized -------------|                       |
-   |                                                          |
-   |-- login() →→→→→→→→→→→→→→→→→→→→ /oauth2/v2.0/authorize ->|
-   |<---------------------- redirect w/ code + state ---------|
-   |                                                          |
-   |-- POST /api/auth/callback ------>|                       |
-   |                                  |-- exchange code ----->|
-   |                                  |<-- id_token, access ---|
-   |<-- 200 { token, user } ----------|                       |
-   |                                                          |
-   |-- GET /api/deployments (bearer)->|                       |
-   |                                  |-- (first request)     |
-   |                                  |-- GET JWKS ---------->|
-   |                                  |<-- keys --------------|
-   |                                  |-- validate signature  |
-   |                                  |-- validate iss, aud, exp
-   |                                  |-- extract claims      |
-   |<-- 200 [deployments] ------------|                       |
+Browser (web UI)                      Deckwatch API              Entra ID
+   |                                        |                        |
+   |-- GET /api/settings (public) --------->|                        |
+   |<-- auth: enabled, tenant, client ------|  (from the database)   |
+   |                                                                 |
+   |-- /oauth2/v2.0/authorize?response_type=id_token --------------->|
+   |<-- redirect to /auth/callback#id_token=...&state=... -----------|
+   |   (checks state and nonce, keeps the token in sessionStorage)   |
+   |                                                                 |
+   |-- GET /api/namespaces (Authorization: Bearer <token>) -->|      |
+   |                                        |-- GET JWKS (cached) -->|
+   |                                        |<-- keys ---------------|
+   |                                        |-- check signature,     |
+   |                                        |   iss, aud, exp        |
+   |<-- 200 [namespaces] -------------------|                        |
 ```
 
 ## JWT validation
@@ -78,28 +79,64 @@ The JWKS cache lives on `AuthConfig.jwks` (Arc<RwLock<...>>) with a 1h TTL
 and on-demand refresh when an unknown `kid` is encountered. Refresh writes
 take the write lock with a double-check to avoid stampedes.
 
-## Activation
+## Turning it on
 
-Uncomment / add to `src/routes.rs`:
+1. Register the app in Entra ID (above).
+2. In **Settings → Authentication**, enter the tenant and client IDs (and
+   the redirect URI and scopes, if not the defaults), turn the switch on and
+   save. The web UI reads these from the database to decide whether to send
+   users to Entra to sign in, and does so after a page reload; the API
+   doesn't require the token yet. Do this first: once the API requires a
+   token, saving settings needs one too. (A fresh install whose Helm values
+   set `auth` from the start can skip this step, as its database is seeded
+   from the settings ConfigMap.)
+3. Set the same values in Helm:
 
-```rust
-use axum::middleware;
-use crate::auth::{self, AuthConfig};
+   ```yaml
+   settings:
+     defaults:
+       auth:
+         enabled: true
+         tenant_id: "<directory (tenant) id>"
+         client_id: "<application (client) id>"
+   ```
 
-// Build once at startup after loading settings. In practice, wire this
-// through AppState so the config can be swapped when settings change
-// without a restart.
-let auth_config = AuthConfig::from_settings(state.current_auth_settings());
+   The chart renders them into the settings ConfigMap (`deckwatch-config` by
+   default) on every `helm install` and `helm upgrade`. Editing the
+   ConfigMap by hand works too, but the next `helm upgrade` puts the Helm
+   values back.
+4. Run `helm upgrade`, then restart deckwatch
+   (`kubectl rollout restart deployment/<release>`): deckwatch reads `auth`
+   only at startup, and a changed ConfigMap doesn't restart the pod. The log
+   then says `Entra authentication enforcement is ON`.
 
-let api = api.layer(middleware::from_fn_with_state(
-    auth_config,
-    auth::require_auth,
-));
-```
+Keep the two in step. With the Helm value on and the switch off, the web UI
+doesn't sign users in, and its API calls fail with `401`; with the switch on
+and the Helm value off, users sign in, but the API still answers requests
+without a token. To turn authentication off, go the other way round: the
+Helm value first (upgrade and restart), then the switch.
 
-Then set `auth.enabled = true` in the deckwatch settings ConfigMap. When
-`enabled` is `false` (or tenant/client ids are blank), the middleware is a
-pass-through — safe to leave layered in staging.
+When `enabled` is `false`, or the tenant or client id is blank, the
+middleware lets every request through.
+
+## What it doesn't cover
+
+- **`/mcp`.** The MCP endpoint is outside the authentication layer, so MCP
+  clients never need a token, with authentication on or off
+  ([#361](https://github.com/alexconrey/deckwatch/issues/361)). Restrict who
+  can reach deckwatch at the network level.
+- **The other public routes:** `/api/healthz`, `/api/readyz`,
+  `/api/features`, `GET /api/settings` (the web UI reads `auth` from it
+  before sign-in; it masks secrets), `/api/frontend-metrics`, the API docs
+  (`/api/docs`, `/api/openapi.yaml`, `/api/docs/pages`), `/api/license`,
+  `/api/webhooks/git`, `/api/admission/validate`, `/metrics`, and the OCI
+  registry's `/v2/*` (see [REGISTRY.md](REGISTRY.md)).
+- **Parts of the web UI.** Log streams, the pod terminal and port-forward,
+  among others, open `EventSource` or WebSocket connections or plain
+  `fetch` calls that can't send the token yet, so they fail with
+  authentication on ([#359](https://github.com/alexconrey/deckwatch/issues/359)).
+- **Permissions.** Any valid token can do everything; see
+  [RBAC mapping (planned)](#rbac-mapping-planned).
 
 ## Extracting the caller in handlers
 
@@ -141,5 +178,5 @@ To develop against a real Entra tenant:
 1. Add `http://localhost:5173/auth/callback` as an SPA redirect URI.
 2. Point vite proxy at your backend and log in via the UI.
 
-To develop without a tenant, leave `auth.enabled = false` — the middleware
-and composable both no-op cleanly.
+To develop without a tenant, leave `auth.enabled` false in both places: the
+middleware and the composable both let everything through.

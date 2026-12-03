@@ -45,6 +45,25 @@ Changes merged since the last release are listed under `[Unreleased]`.
   release stores, the OTLP endpoints and Grafana settings under **Settings →
   Observability** and the MCP guardrails, so check them after upgrading
   again. (#324)
+- **Authentication is set only by the Helm value `settings.defaults.auth`,
+  and `/mcp` never requires a token.** The API reads `auth` from the
+  settings ConfigMap, which the chart renders from that value, and only at
+  startup. The switch under **Settings → Authentication** is saved to the
+  database, where only the web UI reads it, to decide whether to send users
+  to Entra to sign in; the API ignores it (#360). Yet the page said
+  "Authentication is enforced" when it was on, and docs/SETTINGS.md said to
+  turn it on and restart. If you turned it on there and want the API
+  protected, set the same values under `settings.defaults.auth`, run
+  `helm upgrade` and restart deckwatch; the parts of the UI that can't send
+  the token yet (log streams, the pod terminal and port-forward, among
+  others) then fail (#359). docs/MCP.md said MCP clients need a bearer token
+  when Entra authentication is on, but `/mcp` is outside the authentication
+  layer (#361), so restrict who can reach deckwatch at the network level.
+  The Settings page, the chart's comment on the settings ConfigMap,
+  [docs/SETTINGS.md](docs/SETTINGS.md#configuring-auth),
+  [docs/AUTH.md](docs/AUTH.md) and
+  [docs/MCP.md](docs/MCP.md#authentication) now say so; the fixes wait for
+  #359.
 - **Run one deckwatch replica; multi-replica isn't supported yet (#397).**
   Every replica runs the background work: GitOps polling and builds, plugin
   reconciliation and the plugin status worker. Two replicas can start the

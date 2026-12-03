@@ -237,9 +237,13 @@ Claude Code will:
 
 ### Authentication
 
-The MCP endpoint is currently unauthenticated — it relies on network-level
-access control (the same as the deckwatch UI). If deckwatch has Entra
-authentication enabled, MCP clients will need to provide a bearer token.
+The MCP endpoint is never authenticated. `/mcp` is outside deckwatch's
+authentication layer, so MCP clients need no token, even with Entra
+authentication on ([#361](https://github.com/alexconrey/deckwatch/issues/361)).
+Anyone who can reach it can call every tool it lists, with deckwatch's
+service account behind them. Restrict who can reach deckwatch at the
+network level, and use the [guardrails](#guardrails) and the namespace
+allowlist below to limit what the tools may do. See [AUTH.md](AUTH.md).
 
 ### Namespace Scoping
 

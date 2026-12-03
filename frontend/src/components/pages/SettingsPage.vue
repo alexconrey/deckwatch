@@ -1873,29 +1873,19 @@ onMounted(load);
         <!-- Authentication -->
         <div v-else-if="section === 'auth'">
           <v-alert
-            v-if="auth.enabled"
-            type="warning"
-            variant="tonal"
-            class="mb-4"
-            prepend-icon="mdi-shield-lock"
-          >
-            <strong>Authentication is enforced.</strong> All API requests must
-            carry a valid Microsoft Entra bearer token. Users without one will
-            be redirected to sign in on the next request.
-          </v-alert>
-          <v-alert
-            v-else
             type="warning"
             variant="tonal"
             class="mb-4"
             prepend-icon="mdi-alert-circle-outline"
           >
-            <strong>Enabling auth will require all users to sign in via
-            Microsoft Entra.</strong> Confirm the Tenant ID and Client ID
-            below match a working App Registration before you flip the
-            toggle -- an invalid config will lock everyone out. The backend
-            reads this setting once at pod start, so a change here requires
-            restarting the deckwatch pods to take effect.
+            <strong>These settings don't turn on authentication for the API.</strong>
+            The API requires a Microsoft Entra token only when the Helm value
+            <code>settings.defaults.auth</code> turns it on; deckwatch reads that value
+            once, at startup. What you save here only tells the web UI whether to send
+            users to Entra to sign in, after a page reload, so keep it the same as the
+            Helm value. The MCP endpoint (<code>/mcp</code>) never requires a token.
+            See <router-link :to="{ name: 'Docs', params: { slug: 'auth' } }">Authentication</router-link>
+            in the docs.
           </v-alert>
 
           <v-switch

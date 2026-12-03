@@ -177,6 +177,16 @@ test.describe("Settings", () => {
     await page.getByLabel("Enable Agent Feedback").uncheck();
     await expect(nav.getByText("Agent Feedback", { exact: true })).toBeHidden();
   });
+
+  test("the Authentication section never claims the API is protected (#360)", async ({ app, page, mockState }) => {
+    // Saved on, as after turning the switch on. Without a tenant the web UI
+    // doesn't send the browser to Entra, so the page renders.
+    mockState.settings.auth = { enabled: true, tenant_id: "", client_id: "" };
+    await app.goto("/settings");
+    await section(page, "Authentication");
+    await expect(page.getByText("These settings don't turn on authentication for the API.")).toBeVisible();
+    await expect(page.getByText("Authentication is enforced", { exact: false })).toHaveCount(0);
+  });
 });
 
 test.describe("Settings: OpenTelemetry export", () => {
