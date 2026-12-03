@@ -199,6 +199,8 @@ pub async fn run() {
         },
     );
 
+    watcher::heartbeat()
+        .set_stale_after(std::time::Duration::from_secs(config.watcher_stale_after));
     let watcher_state = state.clone();
     tokio::spawn(async move {
         tracing::info!("starting git watcher");
