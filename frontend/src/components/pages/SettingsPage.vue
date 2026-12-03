@@ -459,7 +459,7 @@ const loadedPlugins = ref<PluginSummary[]>([]);
 const loadedPluginsError = ref<string | null>(null);
 const mcpTuning = ref<McpTuning>({});
 const mcpGuardrails = ref<McpGuardrails>(defaultGuardrails());
-const marketplaceUrl = ref('http://market.deckwatch.io/catalog.json');
+const marketplaceUrl = ref('https://market.deckwatch.io/catalog.json');
 const marketplaceOpen = ref<string | null>(null);
 
 const mcpTuningGroups = [
@@ -584,7 +584,7 @@ function applySettings(s: DeckwatchSettings) {
   plugins.value = s.plugins ?? [];
   mcpTuning.value = s.mcp_tuning ?? {};
   mcpGuardrails.value = withGuardrailDefaults(s.mcp_tuning?.guardrails);
-  marketplaceUrl.value = s.marketplace_url ?? 'http://market.deckwatch.io/catalog.json';
+  marketplaceUrl.value = s.marketplace_url ?? 'https://market.deckwatch.io/catalog.json';
   ociRegistries.value = s.oci_registries ?? [];
   gitTokenSecrets.value = s.git_token_secrets ?? [];
   ingressTemplates.value = (s.ingress_templates ?? []).map((t) => ({
@@ -3408,7 +3408,7 @@ onMounted(load);
               <v-text-field
                 v-model="marketplaceUrl"
                 label="Marketplace URL"
-                :placeholder="'http://market.deckwatch.io/catalog.json'"
+                :placeholder="'https://market.deckwatch.io/catalog.json'"
                 variant="outlined"
                 density="compact"
                 hint="URL of the plugin marketplace catalog JSON. Leave blank to disable. Point to an internal mirror for air-gapped environments."

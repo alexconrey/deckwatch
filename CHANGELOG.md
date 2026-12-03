@@ -19,6 +19,14 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Upgrade notes
 
+- **If your settings still say `http://market.deckwatch.io/catalog.json`,
+  change it to `https://market.deckwatch.io/catalog.json`** (**Settings →
+  Advanced → Marketplace URL**). The default is now the `https://` URL (see
+  Fixed), but it applies only when the settings store no `marketplace_url`.
+  Every save in the Settings page stores the URL it shows, so settings saved
+  before this release usually still have the `http://` one, and on a
+  deckwatch served over HTTPS the browser blocks it: the Marketplace shows a
+  fetch error instead of the catalog. (#443)
 - **`/api/healthz`, the chart's liveness probe, now fails when the GitOps
   watcher stops making progress, so Kubernetes restarts the container.** The
   limit is `DECKWATCH_WATCHER_STALE_AFTER` seconds, 600 by default; set it
@@ -444,6 +452,12 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Fixed
 
+- **The plugin Marketplace loads when deckwatch is served over HTTPS.** The
+  default `marketplace_url` was `http://market.deckwatch.io/catalog.json`.
+  The browser fetches the catalog itself, so on an HTTPS page it blocked
+  that request as mixed content. The default, and the Settings page's
+  placeholder for the field, are now `https://market.deckwatch.io/catalog.json`.
+  A URL already stored in the settings is kept; see Upgrade notes. (#443)
 - **The chart's rollouts no longer hang on the filesystem registry's
   ReadWriteOnce PVC.** The chart ran one replica with the Recreate strategy
   only while it mounted the SQLite data volume. With the registry on
