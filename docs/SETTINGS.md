@@ -168,7 +168,10 @@ Set them under Settings → Notifications:
 - `namespaces`: the namespaces to send about (empty sends all).
 
 Settings are read from the database on every send, so a change applies to
-the next notification. The **Test** button sends a test message.
+the next notification. The **Test** button sends a test message. If the
+webhook answers with an error, the button shows only its status code; the
+start of the response body is in deckwatch's log (`webhook returned an error
+status`), with credentials in URLs masked.
 
 What deckwatch sends today:
 

@@ -184,6 +184,17 @@ Changes merged since the last release are listed under `[Unreleased]`.
 
 ### Security
 
+- **The notification test endpoint no longer returns the webhook's response
+  body.** When the webhook answered with an error status,
+  `POST /api/notifications/test` put the response body in its error. With
+  authentication off, the default, anyone who could reach the API could set
+  the webhook URL to an internal address and read the reply through
+  deckwatch. The error now carries only the status code. deckwatch logs the
+  start of the body instead: at most 512 bytes, on one line, with
+  credentials in URLs masked. It reads no more than 4 KB of it, and the
+  warning for a failed notification no longer logs the whole body either.
+  Webhook URLs aren't validated yet, so the endpoint still reaches internal
+  addresses and reports their status code. Part of #341.
 - **Plugins can't put an IAM role on a namespace's `default` ServiceAccount.**
   Every pod that doesn't name a ServiceAccount runs as `default`, and
   deckwatch would set a plugin's IRSA role on it when the plugin asked for a

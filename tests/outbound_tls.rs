@@ -1043,8 +1043,11 @@ async fn notification_webhook_posts_slack_compatible_json() {
     assert!(body["attachments"].is_array());
 }
 
+/// The status only: the test endpoint returns this error to its caller, so
+/// the target's body would give anyone who can set the webhook URL a way to
+/// read internal HTTP responses (#341). deckwatch logs the body instead.
 #[tokio::test]
-async fn notification_webhook_errors_carry_status_and_body() {
+async fn notification_webhook_errors_carry_the_status_only() {
     let pki = pki();
     let upstream = MockUpstream::start(
         localhost_cert(&pki.extra),
@@ -1061,9 +1064,7 @@ async fn notification_webhook_errors_carry_status_and_body() {
     )
     .await
     .expect_err("404");
-    let msg = err.to_string();
-    assert!(msg.contains("404"), "{msg}");
-    assert!(msg.contains("no_service"), "{msg}");
+    assert_eq!(format!("{err:#}"), "webhook returned 404 Not Found");
 }
 
 #[tokio::test]
